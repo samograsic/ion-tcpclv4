@@ -44,7 +44,7 @@ EOF
     {
         echo "1"
         echo "a scheme ipn 'ipnfw' 'ipnadminep'"
-        for svc in 0 1 2 3 7; do echo "a endpoint ipn:$node.$svc q"; done
+        for svc in 0 1 2 3 4 7; do echo "a endpoint ipn:$node.$svc q"; done
         echo "a protocol tcp4"
         echo "a induct tcp4 0.0.0.0:$port tcp4cli"
         for p in "$@"; do echo "a outduct tcp4 ${p#*=} tcp4clo"; done
