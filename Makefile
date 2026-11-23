@@ -20,6 +20,22 @@ CFLAGS  += -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
            -DBUILD_BPv7
 ION_INC := -I$(ION_SRC)/ici/include -I$(ION_SRC)/bpv7/include \
            -I$(ION_SRC)/bpv7/library -I$(ION_SRC)/ici/library -I.
+
+# An ION API mismatch must fail the build, never link-time-later.
+CFLAGS  += -Werror=implicit-function-declaration
+
+# ION 4.2 replaced getOwnNodeNbr() with getOwnFqnn() (RFC 9758 ipn EIDs).
+ifneq ($(shell grep -s getOwnFqnn $(ION_SRC)/ici/include/ion.h),)
+CFLAGS  += -DION_HAS_FQNN
+endif
+
+# Record which ION tree the objects were built against; rebuild when
+# ION_SRC changes (otherwise objects built for another ION are reused).
+.DEFAULT_GOAL := all
+ION_STAMP := .ion-src.$(shell echo '$(abspath $(ION_SRC))' | md5sum | cut -c1-8)
+$(ION_STAMP):
+	rm -f .ion-src.* tcp4cli.o tcp4clo.o tests/bigecho
+	touch $@
 LDFLAGS += -L$(ION_LIB) -Wl,-rpath,$(ION_LIB)
 LIBS     = -lbp -lici -lpthread -lm -lrt
 
@@ -33,10 +49,10 @@ tcp4cli: tcp4cli.o tcp4cl_proto.o
 tcp4clo: tcp4clo.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
-tcp4cli.o: tcp4cli.c tcp4cl.h
+tcp4cli.o: tcp4cli.c tcp4cl.h $(ION_STAMP)
 	$(CC) $(CFLAGS) $(ION_INC) -c $< -o $@
 
-tcp4clo.o: tcp4clo.c
+tcp4clo.o: tcp4clo.c $(ION_STAMP)
 	$(CC) $(CFLAGS) $(ION_INC) -c $< -o $@
 
 # The protocol layer has no ION dependencies.
@@ -51,13 +67,13 @@ check: tests/test_proto
 	./tests/test_proto
 
 # Full-payload echo used by the interop tests (ION's bpecho truncates).
-tests/bigecho: tests/bigecho.c
+tests/bigecho: tests/bigecho.c $(ION_STAMP)
 	$(CC) $(CFLAGS) $(ION_INC) $(LDFLAGS) -o $@ $< $(LIBS)
 
 install: $(PROGRAMS) tests/bigecho
 	install -m 755 $(PROGRAMS) tests/bigecho $(PREFIX)/bin/
 
 clean:
-	rm -f *.o $(PROGRAMS) tests/test_proto tests/bigecho
+	rm -f *.o .ion-src.* $(PROGRAMS) tests/test_proto tests/bigecho
 
 .PHONY: all check install clean

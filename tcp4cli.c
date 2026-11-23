@@ -99,7 +99,7 @@ typedef enum
 typedef struct outxfer
 {
 	uint64_t	id;
-	Object		zco;
+	SdrObject		zco;
 	uint64_t	length;
 	uint64_t	acked;
 	int		sending;	/*	Sender still owns it.	*/
@@ -582,7 +582,7 @@ static void	abortSocket(Session *s)
 
 /*	*	*	ION custody hand-off	*	*	*	*/
 
-static void	reportXmit(Object zco, int success, const char *tag)
+static void	reportXmit(SdrObject zco, int success, const char *tag)
 {
 	Sdr	sdr = getIonsdr();
 	int	result;
@@ -676,7 +676,7 @@ static void	releaseSession(Session *s)
 static int	limitPayload(Link *link, uint64_t peerXferMru)
 {
 	Sdr		sdr = getIonsdr();
-	Object		ductObj;
+	SdrObject		ductObj;
 	Outduct		duct;
 	unsigned int	limit;
 	int		applied = 0;
@@ -720,7 +720,7 @@ MRU).", link->ductName, limit);
  *	failPipeline() when the session is reaped.  Returns 0 if the
  *	session remains usable, -1 if it must be abandoned.		*/
 
-static int	sendTransfer(Link *link, Session *s, Object zco, uint8_t *buf)
+static int	sendTransfer(Link *link, Session *s, SdrObject zco, uint8_t *buf)
 {
 	Sdr		sdr = getIonsdr();
 	uint8_t		hdr[TCP4CL_XFER_SEG_MAX_HDR_LEN];
@@ -905,7 +905,7 @@ static int	sendTransfer(Link *link, Session *s, Object zco, uint8_t *buf)
 static void	*senderMain(void *parm)
 {
 	Link		*link = (Link *) parm;
-	Object		zco;
+	SdrObject		zco;
 	BpAncillaryData	ancillary;
 	Session		*s;
 	uint8_t		*buf;
@@ -1753,7 +1753,7 @@ static int	handleAck(Session *s)
 	uint64_t	acked;
 	OutXfer		*x;
 	OutXfer		*prev = NULL;
-	Object		zco = 0;
+	SdrObject		zco = 0;
 	int		report = 0;
 	int		r;
 
@@ -1796,7 +1796,7 @@ static int	handleRefuse(Session *s)
 	uint64_t	id;
 	OutXfer		*x;
 	OutXfer		*prev = NULL;
-	Object		zco = 0;
+	SdrObject		zco = 0;
 	int		success;
 	int		report = 0;
 	int		r;
@@ -2152,13 +2152,13 @@ static int	rescanPlans(void)
 	PsmPartition	wm = getIonwm();
 	BpVdb		*vdb = getBpVdb();
 	ClProtocol	clp;
-	Object		protocolElt;
-	Object		protocolObj;
+	SdrObject		protocolElt;
+	SdrObject		protocolObj;
 	PsmAddress	vplanElt;
 	VPlan		*vplan;
-	Object		planObj;
-	Object		ductElt;
-	Object		outductElt;
+	SdrObject		planObj;
+	SdrObject		ductElt;
+	SdrObject		outductElt;
 	VOutduct	*vduct;
 	PsmAddress	vductElt;
 	Link		*link;
@@ -2696,8 +2696,20 @@ int	main(int argc, char *argv[])
 	gDebug = (int) envU64("TCP4CL_DEBUG", 0);
 	if (gSegmentMru == 0) gSegmentMru = 1;
 	if (gMaxSegment == 0) gMaxSegment = 1;
+#ifdef ION_HAS_FQNN
+	{
+		/*	ION >= 4.2: RFC 9758 fully-qualified node
+		 *	numbers ("N" or "allocator.N").			*/
+
+		char	nbrBuf[48];
+
+		putFqn(nbrBuf, getOwnFqnn());
+		isprintf(gNodeId, sizeof gNodeId, "ipn:%s.0", nbrBuf);
+	}
+#else
 	isprintf(gNodeId, sizeof gNodeId, "ipn:" UVAST_FIELDSPEC ".0",
 			getOwnNodeNbr());
+#endif
 
 	gListenSock = openListener(ductName);
 	if (gListenSock < 0)

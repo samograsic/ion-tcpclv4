@@ -3,10 +3,16 @@
 #
 #   ion_node.sh start <node#> <dir> <listen-port> [<peer-node#>=<host:port> ...]
 #   ion_node.sh stop  <dir>
+#   ion_node.sh purge
 #
 # Each node gets its own SDR/working-memory keys and ION_NODE_LIST_DIR, so
 # several nodes can run on one host.  tcp4cli/tcp4clo must be on PATH.
 # Extra environment for tcp4cli (TCP4CL_*) is inherited from the caller.
+#
+# WARNING: "purge" kills every ION process on this host and removes ALL
+# System V IPC owned by the current user.  The test suites call it at start
+# and at exit.  Run them only on a dedicated test machine -- never on a
+# host running a live ION node (such as the Raspberry Pi).
 
 set -e
 cmd=$1; shift
@@ -69,8 +75,21 @@ stop)
     ionadmin . >/dev/null 2>&1 || true
     sleep 1
     ;;
+purge)
+    # ION 4.2's shutdown can leave shared memory (working memory, SDR
+    # catalogue) behind; a later node with the same keys then attaches to
+    # stale state and ionadmin aborts ("No space left in small pool").
+    killm >/dev/null 2>&1 || true
+    pkill -x tcp4cli 2>/dev/null || true
+    sleep 1
+    for t in m s q; do
+        for id in $(ipcs -$t 2>/dev/null | awk -v u="$(id -un)" '$3 == u {print $2}'); do
+            ipcrm -$t "$id" 2>/dev/null || true
+        done
+    done
+    ;;
 *)
-    echo "usage: $0 start|stop ..." >&2
+    echo "usage: $0 start|stop|purge ..." >&2
     exit 2
     ;;
 esac

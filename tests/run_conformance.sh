@@ -19,12 +19,12 @@ make -s -C "$REPO" ION_SRC="$ION_SRC" ION_LIB="$ION_PREFIX/lib" \
 cleanup() {
     pkill -f "bigecho ipn:$NODE.3" 2>/dev/null
     bash "$REPO/tests/ion_node.sh" stop "$WORK/ion" 2>/dev/null
-    killm >/dev/null 2>&1
+    bash "$REPO/tests/ion_node.sh" purge
 }
 trap cleanup EXIT
 
 rm -rf "$WORK"; mkdir -p "$WORK"
-killm >/dev/null 2>&1; pkill -x tcp4cli 2>/dev/null; sleep 1
+bash "$REPO/tests/ion_node.sh" purge
 export TCP4CL_TRANSFER_MRU=100000 TCP4CL_DEBUG=1
 bash "$REPO/tests/ion_node.sh" start $NODE "$WORK/ion" $PORT || exit 1
 (cd "$WORK/ion" && exec bigecho ipn:$NODE.3 > bigecho.log 2>&1) &

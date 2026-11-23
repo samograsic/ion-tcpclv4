@@ -27,9 +27,9 @@ int	main(int argc, char **argv)
 	char		source[256];
 	char		*data;
 	vast		len;
-	Object		extent;
-	Object		zco;
-	Object		newBundle;
+	SdrObject		extent;
+	SdrObject		zco;
+	SdrObject		newBundle;
 	unsigned long	echoed = 0;
 
 	if (argc < 2)
@@ -96,7 +96,7 @@ int	main(int argc, char **argv)
 
 		zco = ionCreateZco(ZcoSdrSource, extent, 0, len,
 				BP_STD_PRIORITY, 0, ZcoOutbound, &attendant);
-		if (zco == 0 || zco == (Object) ERROR
+		if (zco == 0 || zco == (SdrObject) ERROR
 		|| bp_send(sap, source, NULL, 300, BP_STD_PRIORITY,
 				NoCustodyRequested, 0, 0, NULL, zco,
 				&newBundle) < 1)

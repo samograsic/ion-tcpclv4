@@ -1,7 +1,8 @@
 # ION TCPCLv4 convergence-layer adapter (RFC 9174)
 
 A TCP Convergence Layer Protocol version 4 ([RFC 9174]) adapter for NASA
-JPL's [ION] DTN implementation (tested with ION 4.1.2, BPv7). It
+JPL's [ION] DTN implementation (BPv7). Tested with ION 4.1.2, 4.2.0 and
+the current `integration` branch of [nasa-jpl/ION-DTN][ION]. It
 interoperates with [Hardy] (Rust) and with itself, and every TCPCLv4
 session carries bundles in **both directions**.
 
@@ -17,6 +18,19 @@ session carries bundles in **both directions**.
 | RFC 9174 conformance (raw-socket peer, `tests/conformance.py`) | 14/14 |
 | ION ↔ ION (`tests/interop_ion.sh`) | 6/6, ~530 Mbit/s with 64 kB bundles on loopback |
 | ION ↔ Hardy (`tests/interop_hardy.sh`) | 5/5 |
+
+The same results were obtained against each ION version:
+
+| ION ([nasa-jpl/ION-DTN][ION]) | All suites |
+|---|---|
+| `ion-open-source-4.1.2` (the version on the Raspberry Pi) | pass |
+| `ion-open-source-4.2.0` (latest release) | pass |
+| `integration` at `62d0df41e` (23 Nov 2026) | pass |
+
+The build detects the ION API automatically. ION 4.2 replaced
+`getOwnNodeNbr()` with `getOwnFqnn()` (RFC 9758 `ipn` node numbers) and
+dropped the `Object` type alias; the code uses `SdrObject` and picks the
+right node-number call.
 
 The suites were run back to back twice with no failures. The code was
 also reviewed independently for concurrency and custody bugs; the
@@ -129,10 +143,12 @@ Environment variables, read when `tcp4cli` starts:
 ## Testing
 
 All suites run on Linux with ION installed (scripts default to
-`~/ion` and `~/work/ION-DTN`; Hardy in `~/work/hardy`):
+`~/ion` and `~/work/ION-DTN`; Hardy in `~/work/hardy`). To test another
+ION build, set `ION_PREFIX` and `ION_SRC`:
 
 ```sh
 tests/run_all.sh        # everything below
+ION_PREFIX=~/ion-420 ION_SRC=~/work/ion-src-420 tests/run_all.sh
 ```
 
 * **`tests/test_proto.c`** checks the encoders and parsers against byte
@@ -170,9 +186,13 @@ tests/run_all.sh        # everything below
 * Automatic egress plans created for dial-in peers persist after the
   session ends (as with ION's TCPCLv3), so bundles for that node wait for
   it to reconnect.
-* Built and tested against ION 4.1.2. ION 4.1.2 does not build with
-  GCC 13 unless you add `-Wno-error` (an upstream issue unrelated to this
+* ION 4.1.2 and 4.2.x do not build with GCC 13 unless you configure ION
+  with `CFLAGS='-g -O2 -Wno-error'` (an upstream issue unrelated to this
   CLA).
+* The test suites call `ion_node.sh purge`, which kills all ION processes
+  and removes all of the user's System V IPC (ION 4.2 can leave stale
+  shared memory behind after shutdown). Run the suites only on a dedicated
+  test machine, never on a host with a live ION node.
 
 ## Layout
 

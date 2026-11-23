@@ -84,7 +84,7 @@ cleanup() {
     pkill -f "bigecho ipn:$ION_NODE.3" 2>/dev/null
     bash "$REPO/tests/ion_node.sh" stop "$WORK/ion" 2>/dev/null
     export ION_NODE_LIST_DIR=$WORK/ion
-    killm >/dev/null 2>&1
+    bash "$REPO/tests/ion_node.sh" purge
 }
 trap cleanup EXIT
 
@@ -94,7 +94,7 @@ make -s -C "$REPO" ION_SRC="$ION_SRC" ION_LIB="$ION_PREFIX/lib" \
 
 rm -rf "$WORK"; mkdir -p "$WORK"
 export ION_NODE_LIST_DIR=$WORK/ion
-killm >/dev/null 2>&1; pkill -x tcp4cli 2>/dev/null; sleep 1
+bash "$REPO/tests/ion_node.sh" purge
 
 # ION node 2: tcp4 induct, egress plan to Hardy (node 1).  Segment MRU is
 # reduced so Hardy must segment the large bundles it sends us.

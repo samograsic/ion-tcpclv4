@@ -51,15 +51,15 @@ cleanup() {
     for n in 2 4; do
         on $n pkill -f "bpecho ipn:$n.7" 2>/dev/null
         bash "$REPO/tests/ion_node.sh" stop "$WORK/n$n" >/dev/null 2>&1
-        on $n killm >/dev/null 2>&1
     done
+    bash "$REPO/tests/ion_node.sh" purge
 }
 trap cleanup EXIT
 
 make -s -C "$REPO" ION_SRC="$ION_SRC" ION_LIB="$ION_PREFIX/lib" \
     PREFIX="$ION_PREFIX" install || exit 1
 rm -rf "$WORK"; mkdir -p "$WORK"
-pkill -x tcp4cli 2>/dev/null; sleep 1
+bash "$REPO/tests/ion_node.sh" purge
 export TCP4CL_DEBUG=1
 start_relay
 bash "$REPO/tests/ion_node.sh" start 2 "$WORK/n2" 4556 4=127.0.0.1:4560 || exit 1
