@@ -1,78 +1,59 @@
 #
-# Makefile for ION TCP Convergence Layer Version 4 (TCPCLv4)
-# Based on RFC 9174
+# Makefile for the ION TCPCLv4 (RFC 9174) convergence-layer adapter.
+#
+# ION_SRC  - ION source tree (private headers such as bpP.h live there)
+# ION_LIB  - directory holding libbp / libici (installed or in-tree .libs)
+#
+# Examples:
+#   make ION_SRC=$HOME/work/ION-DTN ION_LIB=$HOME/ion/lib
+#   make ION_SRC=/home/pi/dtn/ione-code ION_LIB=/usr/local/lib
 #
 
-# Compiler and flags
-CC = gcc
-CFLAGS = -Wall -Wextra -std=c99 -O2 -g -fPIC -D_REENTRANT -D_GNU_SOURCE
-INCLUDES = -I./ione-code/ici/include -I./ione-code/ltp/include \
-           -I./ione-code/bpv7/include -I./ione-code/bpv7/library -I.
-LDFLAGS = -L./ione-code -Wl,-rpath,./ione-code
-LIBS = -lici -lltp -lbp -lpthread -lm -lrt
+ION_SRC ?= ./ione-code
+ION_LIB ?= /usr/local/lib
+PREFIX  ?= /usr/local
 
-# Source files
-TCP4CLI_SOURCES = tcp4cli.c tcp4cl_utils.c
-TCP4CLO_SOURCES = tcp4clo.c tcp4cl_utils.c
+CC      ?= gcc
+CFLAGS  ?= -O2 -g
+CFLAGS  += -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare \
+           -std=gnu99 -fPIC -D_REENTRANT -D_GNU_SOURCE -Dlinux \
+           -DBUILD_BPv7
+ION_INC := -I$(ION_SRC)/ici/include -I$(ION_SRC)/bpv7/include \
+           -I$(ION_SRC)/bpv7/library -I$(ION_SRC)/ici/library -I.
+LDFLAGS += -L$(ION_LIB) -Wl,-rpath,$(ION_LIB)
+LIBS     = -lbp -lici -lpthread -lm -lrt
 
-# Object files
-TCP4CLI_OBJECTS = $(TCP4CLI_SOURCES:.c=.o)
-TCP4CLO_OBJECTS = $(TCP4CLO_SOURCES:.c=.o)
+PROGRAMS = tcp4cli tcp4clo
 
-# Executables
-EXECUTABLES = tcp4cli tcp4clo
+all: $(PROGRAMS)
 
-# Default target
-all: $(EXECUTABLES)
-
-# TCPCLv4 Input daemon
-tcp4cli: $(TCP4CLI_OBJECTS)
+tcp4cli: tcp4cli.o tcp4cl_proto.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
-# TCPCLv4 Output daemon
-tcp4clo: $(TCP4CLO_OBJECTS)
+tcp4clo: tcp4clo.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
-# Compile source files to object files
-%.o: %.c tcp4cli.h
-	$(CC) $(CFLAGS) $(INCLUDES) -c $< -o $@
+tcp4cli.o: tcp4cli.c tcp4cl.h
+	$(CC) $(CFLAGS) $(ION_INC) -c $< -o $@
 
-# Clean build artifacts
+tcp4clo.o: tcp4clo.c
+	$(CC) $(CFLAGS) $(ION_INC) -c $< -o $@
+
+# The protocol layer has no ION dependencies.
+tcp4cl_proto.o: tcp4cl_proto.c tcp4cl.h
+	$(CC) $(CFLAGS) -I. -c $< -o $@
+
+# Unit tests for the wire format (no ION needed).
+tests/test_proto: tests/test_proto.c tcp4cl_proto.c tcp4cl.h
+	$(CC) $(CFLAGS) -I. -o $@ tests/test_proto.c tcp4cl_proto.c
+
+check: tests/test_proto
+	./tests/test_proto
+
+install: $(PROGRAMS)
+	install -m 755 $(PROGRAMS) $(PREFIX)/bin/
+
 clean:
-	rm -f $(TCP4CLI_OBJECTS) $(TCP4CLO_OBJECTS) $(EXECUTABLES) *.o
+	rm -f *.o $(PROGRAMS) tests/test_proto
 
-# Install targets
-install: $(EXECUTABLES)
-	@echo "Installing TCPCLv4 daemons..."
-	cp tcp4cli ./ione-code/
-	cp tcp4clo ./ione-code/
-	@echo "Installation complete."
-
-# Test build
-test: clean all
-	@echo "Build test successful - all executables compiled."
-
-# Debug build
-debug: CFLAGS += -DDEBUG -O0
-debug: clean all
-
-# Show help
-help:
-	@echo "TCPCLv4 Convergence Layer Makefile"
-	@echo "=================================="
-	@echo "Targets:"
-	@echo "  all      - Build both tcp4cli and tcp4clo daemons"
-	@echo "  tcp4cli  - Build TCPCLv4 input daemon only"
-	@echo "  tcp4clo  - Build TCPCLv4 output daemon only"
-	@echo "  clean    - Remove all build artifacts"
-	@echo "  install  - Install executables to ION directory"
-	@echo "  test     - Clean build test"
-	@echo "  debug    - Build with debug symbols"
-	@echo "  help     - Show this help message"
-
-# Dependencies
-tcp4cli.o: tcp4cli.c tcp4cli.h
-tcp4clo.o: tcp4clo.c tcp4cli.h
-tcp4cl_utils.o: tcp4cl_utils.c tcp4cli.h
-
-.PHONY: all clean install test debug help
+.PHONY: all check install clean

@@ -4,3 +4,4 @@ tcp4clo
 *.log
 build/
 target/
+tests/test_proto
