@@ -50,10 +50,14 @@ tests/test_proto: tests/test_proto.c tcp4cl_proto.c tcp4cl.h
 check: tests/test_proto
 	./tests/test_proto
 
-install: $(PROGRAMS)
-	install -m 755 $(PROGRAMS) $(PREFIX)/bin/
+# Full-payload echo used by the interop tests (ION's bpecho truncates).
+tests/bigecho: tests/bigecho.c
+	$(CC) $(CFLAGS) $(ION_INC) $(LDFLAGS) -o $@ $< $(LIBS)
+
+install: $(PROGRAMS) tests/bigecho
+	install -m 755 $(PROGRAMS) tests/bigecho $(PREFIX)/bin/
 
 clean:
-	rm -f *.o $(PROGRAMS) tests/test_proto
+	rm -f *.o $(PROGRAMS) tests/test_proto tests/bigecho
 
 .PHONY: all check install clean

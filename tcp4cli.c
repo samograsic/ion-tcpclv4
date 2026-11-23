@@ -803,11 +803,23 @@ static void	startSender(Link *link)
 
 static void	stopSender(Link *link)
 {
-	if (!link->hasSender) return;
+	pthread_t	sender;
+
+	pthread_mutex_lock(&gLock);
+	if (!link->hasSender || link->senderStop)
+	{
+		pthread_mutex_unlock(&gLock);
+		return;
+	}
+
 	link->senderStop = 1;
+	sender = link->sender;
+	pthread_mutex_unlock(&gLock);
 	sm_SemEnd(link->vduct->semaphore);
-	pthread_join(link->sender, NULL);
+	pthread_join(sender, NULL);
+	pthread_mutex_lock(&gLock);
 	link->hasSender = 0;
+	pthread_mutex_unlock(&gLock);
 }
 
 /*	*	*	Session establishment	*	*	*	*/
@@ -1183,6 +1195,40 @@ static Link	*createAutoLink(const char *planEid)
 	return link;
 }
 
+static int	rescanPlans(void);
+
+/*	A session that can still carry new transfers (or soon will).	*/
+
+static int	isLive(Session *s)
+{
+	return s && (s->state == S_OPEN || s->state == S_HANDSHAKE);
+}
+
+/*	Finds a link to planEid whose accepted-session slot is free or
+ *	held by a session that is ending/closed.  Configured links are
+ *	preferred: ION's bpclm always uses the FIRST duct of a plan, so
+ *	adding another duct behind an existing one would strand bundles
+ *	on the first.  Caller holds gLock.				*/
+
+static Link	*findBindableLink(const char *planEid)
+{
+	Link	*link;
+	int	pass;
+
+	for (pass = 0; pass < 2; pass++)
+	{
+		for (link = gLinks; link; link = link->next)
+		{
+			if (link->isAuto != pass) continue;
+			if (!link->isAuto && !link->referenced) continue;
+			if (strcmp(link->planEid, planEid) != 0) continue;
+			if (!isLive(link->chance)) return link;
+		}
+	}
+
+	return NULL;
+}
+
 /*	Binds an established session to a link so that bundles for
  *	the peer can flow over it.  Caller holds gLock.		*/
 
@@ -1212,20 +1258,25 @@ it will carry inbound bundles only.", s->remote);
 		return;
 	}
 
-	/*	Prefer a configured link to this node that has no
-	 *	accepted session yet.					*/
+	/*	Reuse an existing link to this node if possible.  The
+	 *	plans may have changed since the last periodic scan
+	 *	(e.g., ipnadmin runs after bpadmin starts us), so scan
+	 *	again before resorting to a new automatic outduct.	*/
 
-	for (link = gLinks; link; link = link->next)
+	link = findBindableLink(planEid);
+	if (link == NULL)
 	{
-		if (!link->isAuto && link->referenced && link->chance == NULL
-		&& strcmp(link->planEid, planEid) == 0)
-		{
-			link->chance = s;
-			s->link = link;
-			note("[i] tcp4cli session from %s also serves outduct \
-%s", sessTag(s), link->ductName);
-			return;
-		}
+		oK(rescanPlans());
+		link = findBindableLink(planEid);
+	}
+
+	if (link)
+	{
+		link->chance = s;
+		s->link = link;
+		note("[i] tcp4cli session from %s serves outduct %s",
+				sessTag(s), link->ductName);
+		return;
 	}
 
 	link = createAutoLink(planEid);

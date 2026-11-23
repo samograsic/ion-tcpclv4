@@ -5,3 +5,4 @@ tcp4clo
 build/
 target/
 tests/test_proto
+tests/bigecho
