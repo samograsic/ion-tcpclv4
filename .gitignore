@@ -1,0 +1,6 @@
+*.o
+tcp4cli
+tcp4clo
+*.log
+build/
+target/
