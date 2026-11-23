@@ -14,12 +14,14 @@ session carries bundles in **both directions**.
 | Suite | Result |
 |---|---|
 | Wire-format unit tests (`make check`) | 44/44 (x86-64 and Raspberry Pi aarch64) |
-| RFC 9174 conformance (raw-socket peer, `tests/conformance.py`) | 13/13 |
-| ION ↔ ION (`tests/interop_ion.sh`) | 5/5, ~530 Mbit/s with 64 kB bundles on loopback |
+| RFC 9174 conformance (raw-socket peer, `tests/conformance.py`) | 14/14 |
+| ION ↔ ION (`tests/interop_ion.sh`) | 6/6, ~530 Mbit/s with 64 kB bundles on loopback |
 | ION ↔ Hardy (`tests/interop_hardy.sh`) | 5/5 |
 
-The suites were run back to back twice with no failures. See
-[Testing](#testing) for what each one covers.
+The suites were run back to back twice with no failures. The code was
+also reviewed independently for concurrency and custody bugs; the
+defects that review found are fixed and covered by tests (see the git
+history). See [Testing](#testing) for what each one covers.
 
 ### RFC 9174 coverage
 
@@ -30,7 +32,7 @@ The suites were run back to back twice with no failures. See
 | Session extension items (4.8): parsed; unknown critical item → Contact Failure | Yes |
 | XFER_SEGMENT segmentation to the peer's Segment MRU, reassembly (5.2.2) | Yes |
 | XFER_ACK per segment, mirrored flags, cumulative length (5.2.3) | Yes |
-| XFER_REFUSE, sent and honoured, including "Completed" (5.2.4) | Yes |
+| XFER_REFUSE, sent and honoured, including "Completed"; later segments of a refused transfer are refused too (5.2.4) | Yes |
 | Transfer Length extension, sent on multi-segment and enforced against Transfer MRU (5.2.5.1) | Yes |
 | Transfer MRU of peer respected (oversized bundles are fragmented by ION) | Yes |
 | KEEPALIVE and idle timeout at 2 × the interval (5.1.1) | Yes |
@@ -144,7 +146,8 @@ tests/run_all.sh        # everything below
 * **`tests/interop_ion.sh`** runs two ION nodes, one of which has no
   configuration for the other. It covers ping both ways, a 5 MB file with
   checksum, throughput, a 100 MB bundle cut by a TCP reset mid-transfer
-  (re-forwarded and delivered intact), and a graceful CLA restart.
+  (re-forwarded and delivered intact), a graceful CLA restart, and
+  100 MB in each direction at once over a single session.
 * **`tests/interop_hardy.sh`** tests against Hardy's `bp ping` and
   `hardy-bpa-server`. It covers sessions initiated from either side,
   200 kB multi-segment bundles both ways, an outage with reconnect, and an
@@ -158,8 +161,12 @@ tests/run_all.sh        # everything below
 * **No TLS.** RFC 9174 expects TLS in deployed networks, and the peer's
   Node ID is unauthenticated (RFC 9174 §7.9). Use it on trusted networks
   or inside a VPN until TLS is added (OpenSSL, §4.4).
-* The peer's segment size above our Segment MRU is tolerated, not
-  rejected.
+* A segment larger than our Segment MRU is tolerated, not rejected.
+* If an operator deletes (`bpadmin d outduct`) a `tcp4` outduct while
+  its session is active, ION handles the drain thread the same way it
+  does for its TCPCLv3 adapter. Stop the induct or end the session first.
+* A peer that stops reading for 60 s (`SO_SNDTIMEO`) has its session
+  abandoned. Unacknowledged bundles are re-forwarded.
 * Automatic egress plans created for dial-in peers persist after the
   session ends (as with ION's TCPCLv3), so bundles for that node wait for
   it to reconnect.

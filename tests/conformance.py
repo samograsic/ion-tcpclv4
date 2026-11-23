@@ -375,7 +375,10 @@ def test_transfer_mru():
     p.send(segment(START, 5, b"\x00" * 100, tl))
     t, m = p.expect([XFER_REFUSE], 5)
     assert m == dict(reason=4, id=5), m
-    p.send(segment(END, 5, b"\x00" * 100))      # silently discarded
+    # Later segments of a refused transfer SHALL also be refused (5.2.4).
+    p.send(segment(END, 5, b"\x00" * 100))
+    t, m = p.expect([XFER_REFUSE], 5)
+    assert m == dict(reason=4, id=5), m
     # Session must remain usable.
     p.send(segment(START | END, 6, bundle(NODE, 1, 9, 1, b"x", 3)))
     t, m = p.expect([XFER_ACK], 5)
@@ -400,6 +403,19 @@ def test_orphan_segment():
     p.send(segment(END, 99, b"\x00" * 10))
     t, m = p.expect([XFER_REFUSE], 5)
     assert m["id"] == 99, m
+    p.close()
+
+
+@check("5.2.2 zero-length transfer is refused; session survives")
+def test_zero_length():
+    p = Peer()
+    p.handshake()
+    p.send(segment(START | END, 12, b""))
+    t, m = p.expect([XFER_REFUSE], 5)
+    assert m["id"] == 12, m
+    p.send(segment(START | END, 13, bundle(NODE, 1, 9, 1, b"y", 5)))
+    t, m = p.expect([XFER_ACK], 5)
+    assert m["id"] == 13, m
     p.close()
 
 

@@ -17,6 +17,8 @@
 #   I5  graceful CLA restart on the receiver (bpadmin x/s induct) during a
 #       transfer: in-progress transfer completes (RFC 9174 6.1), nothing
 #       lost
+#   I6  100 MB in each direction simultaneously over one session (the
+#       receivers must never block on the socket while senders write)
 #
 # Environment: ION_PREFIX (default ~/ion), ION_SRC (default ~/work/ION-DTN).
 set -u
@@ -151,6 +153,22 @@ result "I4 interrupted transfer re-forwarded, 100 MB file intact" $?
 echo "== I5: 100 MB bundle, receiver CLA gracefully restarted"
 big_transfer 4 cla_restart
 result "I5 100 MB file intact across graceful CLA restart" $?
+
+echo "== I6: 100 MB each way at once over the same session"
+head -c 100000000 /dev/urandom > "$WORK/big2.bin"
+rm -f "$WORK/n2/testfile1" "$WORK/n4/testfile1"
+( on 4 timeout 240 bprecvfile ipn:4.2 1 > /dev/null 2>&1 ) & r4=$!
+( on 2 timeout 240 bprecvfile ipn:2.2 1 > /dev/null 2>&1 ) & r2=$!
+sleep 1
+on 2 bpsendfile ipn:2.1 ipn:4.2 "$WORK/big.bin" > /dev/null 2>&1 &
+on 4 bpsendfile ipn:4.1 ipn:2.2 "$WORK/big2.bin" > /dev/null 2>&1 &
+wait $r4 $r2
+a=$(md5sum < "$WORK/n4/testfile1" 2>/dev/null | cut -d' ' -f1)
+b=$(md5sum < "$WORK/n2/testfile1" 2>/dev/null | cut -d' ' -f1)
+c=$(md5sum < "$WORK/big2.bin" | cut -d' ' -f1)
+echo "2->4 ${a:-<none>}  4->2 ${b:-<none>}"
+[ "$a" = "$sent" ] && [ "$b" = "$c" ]
+result "I6 simultaneous bulk transfer both ways, both intact" $?
 
 echo
 grep -h "tcp4cli" "$WORK/n2/ion.log" | grep -E "session|re-forward|refus" | tail -12

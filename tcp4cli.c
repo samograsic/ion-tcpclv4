@@ -81,6 +81,7 @@
 #define	TCP4_CONTACT_TIMEOUT	30	/*	Seconds.		*/
 #define	TCP4_CONNECT_TIMEOUT	10	/*	Seconds.		*/
 #define	TCP4_ENDING_TIMEOUT	10	/*	Seconds.		*/
+#define	TCP4_SEND_TIMEOUT	60	/*	No-progress limit, s.	*/
 #define	TCP4_MAX_BACKOFF	60	/*	Seconds (RFC 4.1).	*/
 #define	TCP4_RESCAN_INTERVAL	5	/*	Seconds.		*/
 #define	TCP4_MAX_PIPELINE	32	/*	Unacked transfers.	*/
@@ -102,10 +103,27 @@ typedef struct outxfer
 	uint64_t	length;
 	uint64_t	acked;
 	int		sending;	/*	Sender still owns it.	*/
-	int		settled;	/*	Result given to ION.	*/
+	int		settled;	/*	Out of the pipeline.	*/
 	int		refused;
+	int		pending;	/*	Result to report when
+					 *	sender lets go: -1 none,
+					 *	0 failure, 1 success.	*/
 	struct outxfer	*next;
 } OutXfer;
+
+/*	Small control messages (XFER_ACK, XFER_REFUSE) queued by the
+ *	receiver so that it never blocks on the socket while the
+ *	sender is mid-segment.  Prevents a write/write deadlock when
+ *	both peers transfer bulk data on one session at once.		*/
+
+#define CTLQ_LEN	256
+#define CTLQ_MSG	TCP4CL_XFER_ACK_LEN
+
+typedef struct
+{
+	uint8_t		msg[CTLQ_MSG];
+	uint8_t		len;
+} CtlMsg;
 
 struct link;
 
@@ -121,9 +139,17 @@ typedef struct session
 	time_t		stateSince;
 	time_t		lastSend;
 	time_t		lastRecv;
-	int		sentTerm;
+	int		sentTerm;	/*	Under sockMutex.	*/
 	int		recvTerm;
 	int		wasOpen;	/*	Handshake completed.	*/
+	volatile int	cancelled;	/*	Abandon before open.	*/
+	volatile int	busy;		/*	Blocked in ION acq.	*/
+
+	/*	Queued control messages (see CtlMsg).			*/
+
+	pthread_mutex_t	ctlMutex;
+	CtlMsg		ctlq[CTLQ_LEN];
+	int		ctlCount;
 
 	/*	Negotiated parameters.					*/
 
@@ -148,6 +174,7 @@ typedef struct session
 	uint64_t	inXferRecvd;
 	int		discardActive;
 	uint64_t	discardId;
+	uint8_t		discardReason;
 	ReqAttendant	attendant;
 	int		hasAttendant;
 
@@ -174,6 +201,8 @@ typedef struct link
 	pthread_t	sender;
 	int		hasSender;
 	volatile int	senderStop;
+	volatile int	senderExited;	/*	Thread has returned.	*/
+	time_t		mruStall;	/*	Last oversize failure.	*/
 	struct link	*next;
 } Link;
 
@@ -307,10 +336,18 @@ static void	setRecvTimeout(int sock, int seconds)
 
 static void	tuneSocket(int sock)
 {
-	int	one = 1;
+	int		one = 1;
+	struct timeval	tv;
 
 	setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
 	setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+
+	/*	A peer that stops reading must not block a writer
+	 *	forever: send() fails after this long without progress.	*/
+
+	tv.tv_sec = TCP4_SEND_TIMEOUT;
+	tv.tv_usec = 0;
+	setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 }
 
 /*	Returns 1 on success, 0 on EOF, -1 on error/timeout.		*/
@@ -355,26 +392,47 @@ static int	skipAll(int sock, uint64_t len, uint8_t *scratch)
 	return 1;
 }
 
-static int	sendAllLocked(Session *s, const void *buf, size_t len)
+/*	Writes a whole message; caller holds sockMutex.  With
+ *	dontWait, returns 1 (nothing written) if the socket buffer is
+ *	full; once any octet is written the rest is written blocking
+ *	(bounded by SO_SNDTIMEO) so that framing is never broken.
+ *	Returns 0 on success, -1 on failure.				*/
+
+static int	writeLocked(Session *s, const void *buf, size_t len,
+			int dontWait)
 {
 	const uint8_t	*p = buf;
 	ssize_t		n;
+	int		flags = MSG_NOSIGNAL | (dontWait ? MSG_DONTWAIT : 0);
 
+	if (s->sock < 0) return -1;
 	while (len > 0)
 	{
-		n = send(s->sock, p, len, MSG_NOSIGNAL);
+		n = send(s->sock, p, len, flags);
 		if (n < 0)
 		{
 			if (errno == EINTR) continue;
+			if ((errno == EAGAIN || errno == EWOULDBLOCK)
+			&& (flags & MSG_DONTWAIT) && p == buf)
+			{
+				return 1;
+			}
+
 			return -1;
 		}
 
+		flags &= ~MSG_DONTWAIT;
 		p += n;
 		len -= n;
 	}
 
 	s->lastSend = time(NULL);
 	return 0;
+}
+
+static int	sendAllLocked(Session *s, const void *buf, size_t len)
+{
+	return writeLocked(s, buf, len, 0);
 }
 
 /*	Sends one complete message atomically w.r.t. other writers.	*/
@@ -389,27 +447,113 @@ static int	sendMsg(Session *s, const void *buf, size_t len)
 	return result;
 }
 
-/*	Initiates (or acknowledges) session termination.		*/
+/*	Sends all queued control messages; caller holds sockMutex.	*/
 
-static void	sendTerm(Session *s, uint8_t flags, uint8_t reason)
+static int	flushCtlLocked(Session *s)
+{
+	CtlMsg	q[CTLQ_LEN];
+	int	n;
+	int	i;
+
+	pthread_mutex_lock(&s->ctlMutex);
+	n = s->ctlCount;
+	memcpy(q, s->ctlq, n * sizeof(CtlMsg));
+	s->ctlCount = 0;
+	pthread_mutex_unlock(&s->ctlMutex);
+	for (i = 0; i < n; i++)
+	{
+		if (sendAllLocked(s, q[i].msg, q[i].len) < 0) return -1;
+	}
+
+	return 0;
+}
+
+/*	Flushes the control queue unless another thread is writing
+ *	(that thread flushes it at its next message boundary).		*/
+
+static void	flushCtl(Session *s)
+{
+	if (pthread_mutex_trylock(&s->sockMutex) == 0)
+	{
+		if (flushCtlLocked(s) < 0) shutdown(s->sock, SHUT_RDWR);
+		pthread_mutex_unlock(&s->sockMutex);
+	}
+}
+
+/*	Queues XFER_ACK / XFER_REFUSE.  The receiver therefore keeps
+ *	reading even while our sender is blocked mid-segment.		*/
+
+static int	queueCtl(Session *s, const uint8_t *msg, int len)
+{
+	int	result = 0;
+
+	pthread_mutex_lock(&s->ctlMutex);
+	if (s->ctlCount < CTLQ_LEN)
+	{
+		memcpy(s->ctlq[s->ctlCount].msg, msg, len);
+		s->ctlq[s->ctlCount].len = (uint8_t) len;
+		s->ctlCount++;
+		pthread_mutex_unlock(&s->ctlMutex);
+		flushCtl(s);
+		return 0;
+	}
+
+	pthread_mutex_unlock(&s->ctlMutex);
+
+	/*	Queue full: drain it, then send this one, blocking.	*/
+
+	pthread_mutex_lock(&s->sockMutex);
+	if (flushCtlLocked(s) < 0 || sendAllLocked(s, msg, len) < 0)
+	{
+		result = -1;
+	}
+
+	pthread_mutex_unlock(&s->sockMutex);
+	return result;
+}
+
+/*	Initiates (or acknowledges) session termination.  If wait is
+ *	0 the call never blocks: it gives up when another thread is
+ *	writing or the socket buffer is full.  Returns 1 if a
+ *	SESS_TERM has now been sent on this session.			*/
+
+static int	sendTerm(Session *s, uint8_t flags, uint8_t reason, int wait)
 {
 	uint8_t	msg[TCP4CL_SESS_TERM_LEN];
+	int	r;
 
-	if (s->sentTerm) return;
-	s->sentTerm = 1;
+	if (wait) pthread_mutex_lock(&s->sockMutex);
+	else if (pthread_mutex_trylock(&s->sockMutex) != 0) return 0;
+	if (s->sentTerm)
+	{
+		pthread_mutex_unlock(&s->sockMutex);
+		return 1;
+	}
+
 	tcp4cl_encode_sess_term(msg, flags, reason);
-	if (sendMsg(s, msg, sizeof msg) == 0)
+	oK(flushCtlLocked(s));
+	r = writeLocked(s, msg, sizeof msg, !wait);
+	if (r == 0) s->sentTerm = 1;
+	pthread_mutex_unlock(&s->sockMutex);
+	if (r == 0)
 	{
 		note("[i] tcp4cli sent SESS_TERM%s (%s) to %s",
 			(flags & TCP4CL_TERM_REPLY) ? " reply" : "",
 			tcp4cl_term_reason_name(reason), sessTag(s));
 	}
+
+	return r == 0;
 }
+
+/*	Allowed transitions: HANDSHAKE -> OPEN | ENDING | CLOSED,
+ *	OPEN -> ENDING | CLOSED, ENDING -> CLOSED.  (An ending session
+ *	never reopens: RFC 9174 6.1.)					*/
 
 static void	setState(Session *s, SessState state)
 {
 	if (s->state == state) return;
-	if (s->state == S_CLOSED) return;	/*	Terminal.	*/
+	if (s->state == S_CLOSED) return;
+	if (s->state == S_ENDING && state != S_CLOSED) return;
 	s->state = state;
 	s->stateSince = time(NULL);
 	pthread_mutex_lock(&s->plMutex);
@@ -417,9 +561,9 @@ static void	setState(Session *s, SessState state)
 	pthread_mutex_unlock(&s->plMutex);
 }
 
-static void	beginEnding(Session *s, uint8_t reason)
+static void	beginEnding(Session *s, uint8_t reason, int wait)
 {
-	sendTerm(s, 0, reason);
+	oK(sendTerm(s, 0, reason, wait));
 	if (s->state == S_OPEN || s->state == S_HANDSHAKE)
 	{
 		setState(s, S_ENDING);
@@ -525,14 +669,17 @@ static void	releaseSession(Session *s)
 
 /*	Records the peer's Transfer MRU as the outduct's maximum
  *	payload length so that ION fragments oversized bundles
- *	proactively (RFC 9174 section 4.6, Transfer MRU).		*/
+ *	proactively (RFC 9174 section 4.6, Transfer MRU).  Returns 1
+ *	if a new, smaller limit was applied, 0 if fragmentation by
+ *	ION cannot help any further.					*/
 
-static void	limitPayload(Link *link, uint64_t peerXferMru)
+static int	limitPayload(Link *link, uint64_t peerXferMru)
 {
 	Sdr		sdr = getIonsdr();
 	Object		ductObj;
 	Outduct		duct;
 	unsigned int	limit;
+	int		applied = 0;
 
 	if (peerXferMru <= TCP4_PAYLOAD_OVERHEAD + 1024)
 	{
@@ -540,29 +687,38 @@ static void	limitPayload(Link *link, uint64_t peerXferMru)
 	}
 	else if (peerXferMru - TCP4_PAYLOAD_OVERHEAD > 0x7FFFFFFF)
 	{
-		return;		/*	Effectively unlimited.		*/
+		limit = 0x7FFFFFFF;
 	}
 	else
 	{
 		limit = (unsigned int) (peerXferMru - TCP4_PAYLOAD_OVERHEAD);
 	}
 
-	if (sdr_begin_xn(sdr) < 0) return;
+	if (sdr_begin_xn(sdr) < 0) return 0;
 	ductObj = sdr_list_data(sdr, link->vduct->outductElt);
 	sdr_stage(sdr, (char *) &duct, ductObj, sizeof(Outduct));
 	if (duct.maxPayloadLen == 0 || duct.maxPayloadLen > limit)
 	{
 		duct.maxPayloadLen = limit;
 		sdr_write(sdr, ductObj, (char *) &duct, sizeof(Outduct));
+		applied = 1;
+	}
+
+	if (sdr_end_xn(sdr) < 0) return 0;
+	if (applied)
+	{
 		note("[i] tcp4cli limiting payload on %s to %u (peer Transfer \
 MRU).", link->ductName, limit);
 	}
 
-	oK(sdr_end_xn(sdr));
+	return applied;
 }
 
-/*	Transmits one bundle as one TCPCLv4 transfer.  Returns 0 if
- *	the session remains usable, -1 if it must be abandoned.		*/
+/*	Transmits one bundle as one TCPCLv4 transfer.  Every bundle
+ *	passed in gets exactly one success/failure report to ION:
+ *	here, by the receiver thread (XFER_ACK / XFER_REFUSE), or by
+ *	failPipeline() when the session is reaped.  Returns 0 if the
+ *	session remains usable, -1 if it must be abandoned.		*/
 
 static int	sendTransfer(Link *link, Session *s, Object zco, uint8_t *buf)
 {
@@ -579,21 +735,30 @@ static int	sendTransfer(Link *link, Session *s, Object zco, uint8_t *buf)
 	OutXfer		*x;
 	int		aborted = 0;
 	int		broken = 0;
+	int		pending;
 
-	CHKERR(sdr_begin_xn(sdr));
+	if (sdr_begin_xn(sdr) < 0)
+	{
+		putErrmsg("tcp4cli can't begin xn.", link->ductName);
+		reportXmit(zco, 0, link->ductName);
+		return -1;
+	}
+
 	length = zco_length(sdr, zco);
 	sdr_exit_xn(sdr);
-
 	if (length > s->peerXferMru)
 	{
 		/*	RFC 9174 4.6: SHALL NOT exceed peer's Transfer
-		 *	MRU.  Have ION re-forward (and fragment) it.	*/
+		 *	MRU.  Have ION re-forward (and fragment) it.  If
+		 *	fragmentation cannot help, pace the retries; the
+		 *	bundle will eventually expire.			*/
 
 		note("[?] tcp4cli bundle of %llu octets exceeds Transfer MRU \
 %llu of %s.", (unsigned long long) length,
 			(unsigned long long) s->peerXferMru, sessTag(s));
-		limitPayload(link, s->peerXferMru);
+		pending = limitPayload(link, s->peerXferMru);
 		reportXmit(zco, 0, link->ductName);
+		if (!pending) snooze(1);
 		return 0;
 	}
 
@@ -622,7 +787,7 @@ static int	sendTransfer(Link *link, Session *s, Object zco, uint8_t *buf)
 
 		pthread_mutex_unlock(&s->plMutex);
 		reportXmit(zco, 0, link->ductName);
-		beginEnding(s, TCP4CL_TERM_RESOURCE_EXHAUSTION);
+		beginEnding(s, TCP4CL_TERM_RESOURCE_EXHAUSTION, 1);
 		return -1;
 	}
 
@@ -639,6 +804,7 @@ static int	sendTransfer(Link *link, Session *s, Object zco, uint8_t *buf)
 	x->zco = zco;
 	x->length = length;
 	x->sending = 1;
+	x->pending = -1;
 	if (s->plTail) s->plTail->next = x;
 	else s->plHead = x;
 	s->plTail = x;
@@ -666,7 +832,12 @@ static int	sendTransfer(Link *link, Session *s, Object zco, uint8_t *buf)
 		if (chunk == remaining) flags |= TCP4CL_SEG_END;
 		if (chunk > 0)
 		{
-			CHKERR(sdr_begin_xn(sdr));
+			if (sdr_begin_xn(sdr) < 0)
+			{
+				broken = 1;
+				break;
+			}
+
 			got = zco_transmit(sdr, &reader, (vast) chunk,
 					(char *) buf);
 			if (sdr_end_xn(sdr) < 0 || got != (vast) chunk)
@@ -682,7 +853,8 @@ static int	sendTransfer(Link *link, Session *s, Object zco, uint8_t *buf)
 				length, chunk);
 		pthread_mutex_lock(&s->sockMutex);
 		if (sendAllLocked(s, hdr, hdrLen) < 0
-		|| (chunk > 0 && sendAllLocked(s, buf, chunk) < 0))
+		|| (chunk > 0 && sendAllLocked(s, buf, chunk) < 0)
+		|| flushCtlLocked(s) < 0)
 		{
 			pthread_mutex_unlock(&s->sockMutex);
 			note("[?] tcp4cli lost session to %s while sending.",
@@ -692,20 +864,30 @@ static int	sendTransfer(Link *link, Session *s, Object zco, uint8_t *buf)
 		}
 
 		pthread_mutex_unlock(&s->sockMutex);
+		flushCtl(s);	/*	Anything queued meanwhile.	*/
 		remaining -= chunk;
 		flags = 0;
 	}
 
-	/*	Hand ownership of x to whoever settles it.		*/
+	/*	Release x.  If the receiver settled it while we were
+	 *	still reading the ZCO, it left the report to us: ION
+	 *	destroys the ZCO when the result is reported.		*/
 
 	pthread_mutex_lock(&s->plMutex);
 	x->sending = 0;
+	pending = -1;
 	if (x->settled)
 	{
+		pending = x->pending;
 		free(x);
 	}
 
 	pthread_mutex_unlock(&s->plMutex);
+	if (pending >= 0)
+	{
+		reportXmit(zco, pending, sessTag(s));
+	}
+
 	if (broken)
 	{
 		/*	The transfer cannot be completed and the stream
@@ -732,9 +914,15 @@ static void	*senderMain(void *parm)
 	if (buf == NULL)
 	{
 		putErrmsg("tcp4cli can't allocate sender buffer.", NULL);
+		link->senderExited = 1;
 		return NULL;
 	}
 
+	/*	Tell ION this outduct is drained by a thread (as ION's
+	 *	TCPCLv3 adapter does), so it doesn't start a CLO for it.	*/
+
+	link->vduct->cloThread = pthread_self();
+	link->vduct->hasThread = 1;
 	DEBUG("[i] tcp4cli sender started for %s", link->ductName);
 	while (!link->senderStop && gRunning)
 	{
@@ -776,8 +964,10 @@ static void	*senderMain(void *parm)
 		releaseSession(s);
 	}
 
+	link->vduct->hasThread = 0;
 	free(buf);
 	DEBUG("[i] tcp4cli sender stopped for %s", link->ductName);
+	link->senderExited = 1;
 	return NULL;
 }
 
@@ -787,6 +977,7 @@ static void	startSender(Link *link)
 {
 	if (link->hasSender || link->vduct == NULL) return;
 	link->senderStop = 0;
+	link->senderExited = 0;
 	sm_SemUnend(link->vduct->semaphore);
 	sm_SemGive(link->vduct->semaphore);
 	if (pthread_begin(&link->sender, NULL, senderMain, link, "tcp4cli_sender"))
@@ -799,14 +990,17 @@ static void	startSender(Link *link)
 	link->hasSender = 1;
 }
 
-/*	Caller must NOT hold gLock (the sender may need it).		*/
+/*	Stops (or, if it died, collects) a link's sender thread.
+ *	Called only from the main thread, never holding gLock (the
+ *	sender may need it).  Its socket writes are bounded by
+ *	SO_SNDTIMEO, so the join is bounded too.			*/
 
 static void	stopSender(Link *link)
 {
 	pthread_t	sender;
 
 	pthread_mutex_lock(&gLock);
-	if (!link->hasSender || link->senderStop)
+	if (!link->hasSender)
 	{
 		pthread_mutex_unlock(&gLock);
 		return;
@@ -815,10 +1009,11 @@ static void	stopSender(Link *link)
 	link->senderStop = 1;
 	sender = link->sender;
 	pthread_mutex_unlock(&gLock);
-	sm_SemEnd(link->vduct->semaphore);
+	if (!link->senderExited) sm_SemEnd(link->vduct->semaphore);
 	pthread_join(sender, NULL);
 	pthread_mutex_lock(&gLock);
 	link->hasSender = 0;
+	link->senderExited = 0;
 	pthread_mutex_unlock(&gLock);
 }
 
@@ -835,6 +1030,7 @@ static Session	*newSession(int sock, int active)
 	s->stateSince = s->lastSend = s->lastRecv = time(NULL);
 	pthread_mutex_init(&s->sockMutex, NULL);
 	pthread_mutex_init(&s->plMutex, NULL);
+	pthread_mutex_init(&s->ctlMutex, NULL);
 	pthread_cond_init(&s->plCond, NULL);
 	return s;
 }
@@ -883,9 +1079,22 @@ static int	connectTo(Session *s)
 
 		if (errno == EINPROGRESS)
 		{
+			int	ready = 0;
+			int	waited;
+
+			/*	Wait in 1 s slices so shutdown/cancel
+			 *	is never held up by a slow connect.	*/
+
 			pfd.fd = sock;
 			pfd.events = POLLOUT;
-			if (poll(&pfd, 1, TCP4_CONNECT_TIMEOUT * 1000) == 1)
+			for (waited = 0; waited < TCP4_CONNECT_TIMEOUT
+				&& gRunning && !s->cancelled; waited++)
+			{
+				ready = poll(&pfd, 1, 1000);
+				if (ready != 0) break;
+			}
+
+			if (ready == 1)
 			{
 				errLen = sizeof err;
 				getsockopt(sock, SOL_SOCKET, SO_ERROR, &err,
@@ -1044,7 +1253,7 @@ static int	negotiate(Session *s, uint8_t *scratch)
 			 *	terminate with "Version mismatch".	*/
 
 			oK(sendMsg(s, ours, sizeof ours));
-			sendTerm(s, 0, TCP4CL_TERM_VERSION_MISMATCH);
+			oK(sendTerm(s, 0, TCP4CL_TERM_VERSION_MISMATCH, 1));
 		}
 
 		return -1;
@@ -1073,14 +1282,14 @@ without TLS.", s->remote);
 	{
 		note("[?] tcp4cli %s sent an unknown critical session \
 extension.", s->remote);
-		sendTerm(s, 0, TCP4CL_TERM_CONTACT_FAILURE);
+		oK(sendTerm(s, 0, TCP4CL_TERM_CONTACT_FAILURE, 1));
 		return -1;
 	}
 
 	if (si.segmentMru == 0 || si.transferMru == 0)
 	{
 		note("[?] tcp4cli %s advertised an unusable MRU.", s->remote);
-		sendTerm(s, 0, TCP4CL_TERM_CONTACT_FAILURE);
+		oK(sendTerm(s, 0, TCP4CL_TERM_CONTACT_FAILURE, 1));
 		return -1;
 	}
 
@@ -1272,6 +1481,11 @@ it will carry inbound bundles only.", s->remote);
 
 	if (link)
 	{
+		/*	The previous (ending/closed) session loses its
+		 *	link so that it never touches it again: the link
+		 *	may be retired before that session is reaped.	*/
+
+		if (link->chance) link->chance->link = NULL;
 		link->chance = s;
 		s->link = link;
 		note("[i] tcp4cli session from %s serves outduct %s",
@@ -1299,11 +1513,25 @@ static int	sendRefuse(Session *s, uint8_t reason, uint64_t id)
 {
 	uint8_t	msg[TCP4CL_XFER_REFUSE_LEN];
 
-	note("[i] tcp4cli refusing transfer %llu from %s: %s",
+	DEBUG("[i] tcp4cli refusing transfer %llu from %s: %s",
 			(unsigned long long) id, sessTag(s),
 			tcp4cl_refuse_reason_name(reason));
 	tcp4cl_encode_xfer_refuse(msg, reason, id);
-	return sendMsg(s, msg, sizeof msg);
+	return queueCtl(s, msg, sizeof msg);
+}
+
+/*	Refuses transfer id and arranges for the rest of its segments
+ *	to be discarded (and refused, RFC 9174 5.2.4).			*/
+
+static int	refuseXfer(Session *s, uint8_t reason, uint64_t id)
+{
+	note("[i] tcp4cli refusing transfer %llu from %s: %s",
+			(unsigned long long) id, sessTag(s),
+			tcp4cl_refuse_reason_name(reason));
+	s->discardActive = 1;
+	s->discardId = id;
+	s->discardReason = reason;
+	return sendRefuse(s, reason, id);
 }
 
 /*	Returns 1 to continue, 0 on EOF, -1 on failure.		*/
@@ -1396,23 +1624,26 @@ without END.", (unsigned long long) s->inXferId, sessTag(s));
 			s->inXferRecvd = 0;
 			accept = 1;
 		}
+
+		if (refuse >= 0
+		&& refuseXfer(s, (uint8_t) refuse, id) < 0) return -1;
 	}
 	else if (s->inXferActive && id == s->inXferId)
 	{
 		accept = 1;
 	}
-	else if (!(s->discardActive && id == s->discardId))
+	else if (s->discardActive && id == s->discardId)
+	{
+		/*	Later segment of a refused transfer: these
+		 *	SHALL also be refused (RFC 9174 5.2.4).		*/
+
+		if (sendRefuse(s, s->discardReason, id) < 0) return -1;
+	}
+	else
 	{
 		note("[?] tcp4cli unexpected segment for transfer %llu from \
 %s", (unsigned long long) id, sessTag(s));
-		refuse = TCP4CL_REFUSE_UNKNOWN;
-	}
-
-	if (refuse >= 0)
-	{
-		if (sendRefuse(s, (uint8_t) refuse, id) < 0) return -1;
-		s->discardActive = 1;
-		s->discardId = id;
+		if (refuseXfer(s, TCP4CL_REFUSE_UNKNOWN, id) < 0) return -1;
 	}
 
 	/*	Consume the data.					*/
@@ -1422,6 +1653,7 @@ without END.", (unsigned long long) s->inXferId, sessTag(s));
 	{
 		chunk = remaining > TCP4_BUFSZ ? TCP4_BUFSZ : remaining;
 		if ((r = recvAll(s->sock, buf, chunk)) < 1) return r;
+		s->lastRecv = time(NULL);	/*	Data is arriving.	*/
 		remaining -= chunk;
 		if (!accept) continue;
 		s->inXferRecvd += chunk;
@@ -1430,18 +1662,23 @@ without END.", (unsigned long long) s->inXferId, sessTag(s));
 			bpCancelAcq(work);
 			s->inXferActive = 0;
 			accept = 0;
-			if (sendRefuse(s, TCP4CL_REFUSE_NOT_ACCEPTABLE, id) < 0)
+			if (refuseXfer(s, TCP4CL_REFUSE_NOT_ACCEPTABLE, id) < 0)
 			{
 				return -1;
 			}
 
-			s->discardActive = 1;
-			s->discardId = id;
 			continue;
 		}
 
-		if (bpContinueAcq(work, (char *) buf, (int) chunk,
-				&s->attendant, 0) < 0)
+		/*	May block while ION's ZCO space is exhausted;
+		 *	that is not peer idleness.			*/
+
+		s->busy = 1;
+		r = bpContinueAcq(work, (char *) buf, (int) chunk,
+				&s->attendant, 0);
+		s->busy = 0;
+		s->lastRecv = time(NULL);
+		if (r < 0)
 		{
 			putErrmsg("tcp4cli can't continue acquisition.", NULL);
 			return -1;
@@ -1457,7 +1694,20 @@ without END.", (unsigned long long) s->inXferId, sessTag(s));
 	if (flags & TCP4CL_SEG_END)
 	{
 		s->inXferActive = 0;
-		if (bpEndAcq(work) < 0)
+		if (s->inXferRecvd == 0)
+		{
+			/*	A zero-length transfer is not a bundle.	*/
+
+			bpCancelAcq(work);
+			return refuseXfer(s, TCP4CL_REFUSE_NOT_ACCEPTABLE, id)
+					< 0 ? -1 : 1;
+		}
+
+		s->busy = 1;
+		r = bpEndAcq(work);
+		s->busy = 0;
+		s->lastRecv = time(NULL);
+		if (r < 0)
 		{
 			putErrmsg("tcp4cli can't end acquisition.", NULL);
 			return -1;
@@ -1473,7 +1723,25 @@ without END.", (unsigned long long) s->inXferId, sessTag(s));
 	 *	length received so far.					*/
 
 	tcp4cl_encode_xfer_ack(ack, flags, id, s->inXferRecvd);
-	if (sendMsg(s, ack, sizeof ack) < 0) return -1;
+	if (queueCtl(s, ack, sizeof ack) < 0) return -1;
+	return 1;
+}
+
+/*	Removes transfer x from the pipeline with the given result.
+ *	If the sender is still reading x's ZCO, the report to ION is
+ *	deferred to the sender (ION destroys the ZCO on report).
+ *	Caller holds plMutex.  Returns 1 if the caller must report.	*/
+
+static int	settleXfer(Session *s, OutXfer *x, OutXfer *prev, int success)
+{
+	unlinkXfer(s, x, prev);
+	if (x->sending)
+	{
+		x->pending = success;
+		return 0;
+	}
+
+	free(x);
 	return 1;
 }
 
@@ -1486,6 +1754,7 @@ static int	handleAck(Session *s)
 	OutXfer		*x;
 	OutXfer		*prev = NULL;
 	Object		zco = 0;
+	int		report = 0;
 	int		r;
 
 	if ((r = recvAll(s->sock, body, sizeof body)) < 1) return r;
@@ -1506,8 +1775,7 @@ static int	handleAck(Session *s)
 	if ((flags & TCP4CL_SEG_END) && x->acked >= x->length)
 	{
 		zco = x->zco;
-		unlinkXfer(s, x, prev);
-		if (!x->sending) free(x);
+		report = settleXfer(s, x, prev, 1);
 	}
 
 	pthread_mutex_unlock(&s->plMutex);
@@ -1515,9 +1783,9 @@ static int	handleAck(Session *s)
 	{
 		DEBUG("[i] tcp4cli transfer %llu acknowledged by %s",
 				(unsigned long long) id, sessTag(s));
-		reportXmit(zco, 1, sessTag(s));
 	}
 
+	if (report) reportXmit(zco, 1, sessTag(s));
 	return 1;
 }
 
@@ -1529,33 +1797,36 @@ static int	handleRefuse(Session *s)
 	OutXfer		*x;
 	OutXfer		*prev = NULL;
 	Object		zco = 0;
+	int		success;
+	int		report = 0;
 	int		r;
 
 	if ((r = recvAll(s->sock, body, sizeof body)) < 1) return r;
 	reason = body[0];
 	id = tcp4cl_get_u64(body + 1);
+
+	/*	"Completed" means the peer already has the bundle, so
+	 *	treat it as delivered; otherwise ION re-forwards it.	*/
+
+	success = (reason == TCP4CL_REFUSE_COMPLETED);
 	pthread_mutex_lock(&s->plMutex);
 	x = findXfer(s, id, &prev);
 	if (x)
 	{
 		x->refused = 1;
 		zco = x->zco;
-		unlinkXfer(s, x, prev);
-		if (!x->sending) free(x);
+		report = settleXfer(s, x, prev, success);
 	}
 
 	pthread_mutex_unlock(&s->plMutex);
-	note("[i] tcp4cli %s refused transfer %llu: %s", sessTag(s),
-		(unsigned long long) id, tcp4cl_refuse_reason_name(reason));
 	if (zco)
 	{
-		/*	"Completed" means the peer already has the
-		 *	bundle, so treat it as delivered.		*/
-
-		reportXmit(zco, reason == TCP4CL_REFUSE_COMPLETED,
-				sessTag(s));
+		note("[i] tcp4cli %s refused transfer %llu: %s", sessTag(s),
+			(unsigned long long) id,
+			tcp4cl_refuse_reason_name(reason));
 	}
 
+	if (report) reportXmit(zco, success, sessTag(s));
 	return 1;
 }
 
@@ -1571,7 +1842,7 @@ static int	handleTerm(Session *s)
 			tcp4cl_term_reason_name(body[1]), sessTag(s));
 	if (!s->sentTerm)
 	{
-		sendTerm(s, TCP4CL_TERM_REPLY, body[1]);
+		oK(sendTerm(s, TCP4CL_TERM_REPLY, body[1], 1));
 	}
 
 	if (s->state == S_OPEN) setState(s, S_ENDING);
@@ -1602,7 +1873,7 @@ static void	rejectAndEnd(Session *s, uint8_t type, uint8_t reason)
 	/*	We cannot know how long the offending message is, so
 	 *	the stream cannot be resynchronized.			*/
 
-	sendTerm(s, 0, TCP4CL_TERM_UNKNOWN);
+	oK(sendTerm(s, 0, TCP4CL_TERM_UNKNOWN, 1));
 }
 
 static void	messageLoop(Session *s, AcqWorkArea *work, uint8_t *buf)
@@ -1689,19 +1960,28 @@ static void	*receiverMain(void *parm)
 	if (work == NULL)
 	{
 		putErrmsg("tcp4cli can't get acquisition work area.", NULL);
-		sendTerm(s, 0, TCP4CL_TERM_RESOURCE_EXHAUSTION);
+		oK(sendTerm(s, 0, TCP4CL_TERM_RESOURCE_EXHAUSTION, 1));
 		goto done;
 	}
 
 	if (ionStartAttendant(&s->attendant) < 0)
 	{
 		putErrmsg("tcp4cli can't start reception attendant.", NULL);
-		sendTerm(s, 0, TCP4CL_TERM_RESOURCE_EXHAUSTION);
+		oK(sendTerm(s, 0, TCP4CL_TERM_RESOURCE_EXHAUSTION, 1));
 		goto done;
 	}
 
 	s->hasAttendant = 1;
 	pthread_mutex_lock(&gLock);
+	if (s->cancelled || s->state != S_HANDSHAKE || !gRunning)
+	{
+		/*	Told to end while negotiating: never open.	*/
+
+		pthread_mutex_unlock(&gLock);
+		oK(sendTerm(s, 0, TCP4CL_TERM_UNKNOWN, 1));
+		goto done;
+	}
+
 	bindSession(s);
 	s->wasOpen = 1;
 	setState(s, S_OPEN);
@@ -1758,6 +2038,7 @@ static Session	*launchSession(int sock, int active, Link *link)
 		putSysErrmsg("tcp4cli can't start receiver thread.", NULL);
 		pthread_mutex_destroy(&s->sockMutex);
 		pthread_mutex_destroy(&s->plMutex);
+		pthread_mutex_destroy(&s->ctlMutex);
 		pthread_cond_destroy(&s->plCond);
 		free(s);
 		return NULL;
@@ -1916,12 +2197,22 @@ static int	rescanPlans(void)
 				continue;
 			}
 
+			findOutduct(gProto, outduct->name, &vduct, &vductElt);
+			if (vductElt == 0) continue;
 			link = findLinkByDuct(outduct->name);
+			if (link && link->vduct != vduct)
+			{
+				/*	Outduct was deleted and re-added
+				 *	by an operator: the old volatile
+				 *	state is gone.  Not usable until its
+				 *	sender (if any) has been retired.	*/
+
+				if (link->hasSender) continue;
+				link->vduct = vduct;
+			}
+
 			if (link == NULL)
 			{
-				findOutduct(gProto, outduct->name, &vduct,
-						&vductElt);
-				if (vductElt == 0) continue;
 				link = (Link *) calloc(1, sizeof(Link));
 				if (link == NULL) continue;
 				istrcpy(link->ductName, outduct->name,
@@ -1986,33 +2277,46 @@ static void	destroySession(Session *s)
 	if (s->sock >= 0) close(s->sock);
 	pthread_mutex_destroy(&s->sockMutex);
 	pthread_mutex_destroy(&s->plMutex);
+	pthread_mutex_destroy(&s->ctlMutex);
 	pthread_cond_destroy(&s->plCond);
 	free(s);
 }
 
-/*	One pass of periodic housekeeping.				*/
+/*	One pass of periodic housekeeping.  Runs only on the main
+ *	thread, which is also the only thread that frees sessions and
+ *	links; so pointers collected under gLock stay valid after it
+ *	is released, until this function frees them at the end.
+ *	No socket is ever written while gLock is held.			*/
 
 #define MAX_DEFERRED	256
 
 static void	tick(int doRescan)
 {
-	time_t	now = time(NULL);
-	Session	*s;
-	Session	**sp;
-	Link	*link;
-	Link	**lp;
-	Session	*dead[MAX_DEFERRED];
-	Link	*stopping[MAX_DEFERRED];
-	Link	*doomed[MAX_DEFERRED];
-	int	nDead = 0, nStopping = 0, nDoomed = 0;
-	int	i;
-	int	hasOpen;
-	uint8_t	ka = TCP4CL_KEEPALIVE;
+	time_t		now = time(NULL);
+	Session		*s;
+	Session		**sp;
+	Link		*link;
+	Link		**lp;
+	Session		*dead[MAX_DEFERRED];
+	Session		*kaList[MAX_DEFERRED];
+	Session		*idleList[MAX_DEFERRED];
+	Session		*endList[MAX_DEFERRED];
+	Session		*flushList[MAX_DEFERRED];
+	Link		*stopping[MAX_DEFERRED];
+	Link		*doomed[MAX_DEFERRED];
+	int		nDead = 0, nKa = 0, nIdle = 0, nEnd = 0, nFlush = 0;
+	int		nStopping = 0, nDoomed = 0;
+	int		i;
+	int		hasOpen;
+	uint8_t		ka = TCP4CL_KEEPALIVE;
+	Sdr		sdr = getIonsdr();
+	VOutduct	*vduct;
+	PsmAddress	vductElt;
 
 	pthread_mutex_lock(&gLock);
 	if (doRescan) oK(rescanPlans());
 
-	/*	Session timers.						*/
+	/*	Session timers: decide, act later.			*/
 
 	for (s = gSessions; s; s = s->next)
 	{
@@ -2022,38 +2326,25 @@ static void	tick(int doRescan)
 			if (now - s->stateSince > TCP4_CONTACT_TIMEOUT
 					+ TCP4_CONNECT_TIMEOUT)
 			{
+				s->cancelled = 1;
 				abortSocket(s);
 			}
 
 			break;
 
 		case S_OPEN:
+			if (nFlush < MAX_DEFERRED) flushList[nFlush++] = s;
 			if (s->keepalive == 0) break;
-			if (now - s->lastRecv > 2 * (time_t) s->keepalive)
+			if (!s->busy
+			&& now - s->lastRecv > 2 * (time_t) s->keepalive)
 			{
 				/*	RFC 9174 5.1.1 idle timeout.	*/
 
-				if (pthread_mutex_trylock(&s->sockMutex) == 0)
-				{
-					pthread_mutex_unlock(&s->sockMutex);
-					sendTerm(s, 0,
-						TCP4CL_TERM_IDLE_TIMEOUT);
-				}
-
-				setState(s, S_ENDING);
-				abortSocket(s);
-				break;
+				if (nIdle < MAX_DEFERRED) idleList[nIdle++] = s;
 			}
-
-			if (now - s->lastSend >= (time_t) s->keepalive
-			&& pthread_mutex_trylock(&s->sockMutex) == 0)
+			else if (now - s->lastSend >= (time_t) s->keepalive)
 			{
-				if (sendAllLocked(s, &ka, 1) < 0)
-				{
-					abortSocket(s);
-				}
-
-				pthread_mutex_unlock(&s->sockMutex);
+				if (nKa < MAX_DEFERRED) kaList[nKa++] = s;
 			}
 
 			break;
@@ -2076,7 +2367,7 @@ static void	tick(int doRescan)
 		}
 	}
 
-	/*	Reap finished sessions.					*/
+	/*	Reap finished sessions (freed at the end of the pass).	*/
 
 	for (sp = &gSessions; *sp; )
 	{
@@ -2106,6 +2397,7 @@ static void	tick(int doRescan)
 				}
 
 				if (link->chance == s) link->chance = NULL;
+				s->link = NULL;
 			}
 
 			dead[nDead++] = s;
@@ -2122,13 +2414,19 @@ static void	tick(int doRescan)
 		link = *lp;
 		hasOpen = (link->planned && link->planned->state == S_OPEN)
 			|| (link->chance && link->chance->state == S_OPEN);
-		if (hasOpen)
+		if (link->hasSender && (link->senderExited || !hasOpen))
+		{
+			/*	Stop it, or collect it if it died; it is
+			 *	restarted next pass if still needed.	*/
+
+			if (nStopping < MAX_DEFERRED)
+			{
+				stopping[nStopping++] = link;
+			}
+		}
+		else if (hasOpen)
 		{
 			startSender(link);
-		}
-		else if (link->hasSender && nStopping < MAX_DEFERRED)
-		{
-			stopping[nStopping++] = link;
 		}
 
 		if (!link->isAuto && link->referenced && gRunning
@@ -2145,7 +2443,18 @@ static void	tick(int doRescan)
 
 		if (!link->isAuto && !link->referenced && link->planned)
 		{
-			beginEnding(link->planned, TCP4CL_TERM_UNKNOWN);
+			if (link->planned->state == S_OPEN)
+			{
+				if (nEnd < MAX_DEFERRED)
+				{
+					endList[nEnd++] = link->planned;
+				}
+			}
+			else if (link->planned->state == S_HANDSHAKE)
+			{
+				link->planned->cancelled = 1;
+				abortSocket(link->planned);
+			}
 		}
 
 		if ((link->isAuto || !link->referenced)
@@ -2162,21 +2471,54 @@ static void	tick(int doRescan)
 
 	pthread_mutex_unlock(&gLock);
 
-	/*	Blocking clean-up, done without holding gLock.		*/
+	/*	Socket writes, never blocking this thread.		*/
+
+	for (i = 0; i < nFlush; i++) flushCtl(flushList[i]);
+	for (i = 0; i < nKa; i++)
+	{
+		s = kaList[i];
+
+		/*	If another thread is writing, a keepalive is
+		 *	not needed.  A full buffer means the peer is
+		 *	slow; the idle timer on its side covers that.	*/
+
+		if (pthread_mutex_trylock(&s->sockMutex) == 0)
+		{
+			if (writeLocked(s, &ka, 1, 1) < 0) abortSocket(s);
+			pthread_mutex_unlock(&s->sockMutex);
+		}
+	}
+
+	for (i = 0; i < nIdle; i++)
+	{
+		s = idleList[i];
+		note("[?] tcp4cli idle timeout on session with %s.",
+				sessTag(s));
+		oK(sendTerm(s, 0, TCP4CL_TERM_IDLE_TIMEOUT, 0));
+		setState(s, S_ENDING);
+		abortSocket(s);
+	}
+
+	for (i = 0; i < nEnd; i++)
+	{
+		beginEnding(endList[i], TCP4CL_TERM_UNKNOWN, 0);
+	}
+
+	/*	Thread joins (bounded by SO_SNDTIMEO).			*/
+
+	for (i = 0; i < nStopping; i++)
+	{
+		link = stopping[i];
+		pthread_mutex_lock(&gLock);
+		hasOpen = (link->planned && link->planned->state == S_OPEN)
+			|| (link->chance && link->chance->state == S_OPEN);
+		pthread_mutex_unlock(&gLock);
+		if (!hasOpen || link->senderExited) stopSender(link);
+	}
 
 	for (i = 0; i < nDead; i++)
 	{
 		destroySession(dead[i]);
-	}
-
-	for (i = 0; i < nStopping; i++)
-	{
-		pthread_mutex_lock(&gLock);
-		link = stopping[i];
-		hasOpen = (link->planned && link->planned->state == S_OPEN)
-			|| (link->chance && link->chance->state == S_OPEN);
-		pthread_mutex_unlock(&gLock);
-		if (!hasOpen) stopSender(link);
 	}
 
 	for (i = 0; i < nDoomed; i++)
@@ -2192,12 +2534,15 @@ static void	tick(int doRescan)
 			DEBUG("[i] tcp4cli removed automatic outduct %s",
 					link->ductName);
 		}
-		else
+		else if (sdr_begin_xn(sdr) == 0)
 		{
 			/*	Configured duct no longer in any plan.
-			 *	Leave the outduct semaphore usable.	*/
+			 *	If it still exists, leave its semaphore
+			 *	usable (it may have been deleted).	*/
 
-			sm_SemUnend(link->vduct->semaphore);
+			findOutduct(gProto, link->ductName, &vduct, &vductElt);
+			if (vductElt) sm_SemUnend(vduct->semaphore);
+			sdr_exit_xn(sdr);
 		}
 
 		free(link);
@@ -2206,20 +2551,37 @@ static void	tick(int doRescan)
 
 static void	shutDown(void)
 {
+	Session	**open = NULL;
 	Session	*s;
+	Link	*l;
+	int	n = 0;
 	int	i;
 	int	busy;
 
-	/*	Terminate all sessions cleanly, then give peers a
-	 *	moment to reply before tearing the sockets down.	*/
+	/*	Terminate all sessions cleanly (without blocking on
+	 *	any peer), then give peers a moment to reply.		*/
 
 	pthread_mutex_lock(&gLock);
-	for (s = gSessions; s; s = s->next)
+	for (s = gSessions; s; s = s->next) n++;
+	if (n > 0) open = (Session **) calloc(n, sizeof(Session *));
+	n = 0;
+	for (s = gSessions; s && open; s = s->next)
 	{
-		if (s->state == S_OPEN) beginEnding(s, TCP4CL_TERM_UNKNOWN);
+		if (s->state == S_OPEN) open[n++] = s;
+		if (s->state == S_HANDSHAKE)
+		{
+			s->cancelled = 1;
+			abortSocket(s);
+		}
 	}
 
 	pthread_mutex_unlock(&gLock);
+	for (i = 0; i < n; i++)
+	{
+		beginEnding(open[i], TCP4CL_TERM_UNKNOWN, 0);
+	}
+
+	free(open);
 	for (i = 0; i < 20; i++)
 	{
 		busy = 0;
@@ -2237,19 +2599,22 @@ static void	shutDown(void)
 	pthread_mutex_lock(&gLock);
 	for (s = gSessions; s; s = s->next)
 	{
+		s->cancelled = 1;
 		abortSocket(s);
 		if (s->hasAttendant) ionPauseAttendant(&s->attendant);
 	}
 
 	pthread_mutex_unlock(&gLock);
 
-	/*	Let tick() reap sessions and retire every link.	*/
+	/*	Let tick() reap sessions and retire every link.  Each
+	 *	reaped session fails its unacknowledged bundles back to
+	 *	ION, so nothing is left in limbo.			*/
 
-	for (i = 0; i < 50; i++)
+	for (i = 0; i < 150; i++)
 	{
 		pthread_mutex_lock(&gLock);
 		busy = (gSessions != NULL || gLinks != NULL);
-		for (Link *l = gLinks; l; l = l->next)
+		for (l = gLinks; l; l = l->next)
 		{
 			l->referenced = 0;
 		}
@@ -2258,6 +2623,12 @@ static void	shutDown(void)
 		if (!busy) break;
 		tick(0);
 		microsnooze(100000);
+	}
+
+	if (busy)
+	{
+		note("[?] tcp4cli: some sessions did not end within 15 s.");
+		for (l = gLinks; l; l = l->next) stopSender(l);
 	}
 }
 
