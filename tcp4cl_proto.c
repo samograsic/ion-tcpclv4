@@ -4,6 +4,8 @@
 									*/
 #include "tcp4cl.h"
 #include <string.h>
+#include <strings.h>
+#include <stdio.h>
 
 int	tcp4cl_encode_contact(uint8_t *buf, int canTls)
 {
@@ -225,4 +227,136 @@ const char	*tcp4cl_refuse_reason_name(uint8_t reason)
 	case TCP4CL_REFUSE_SESS_TERMINATING:	return "Session Terminating";
 	default:				return "Unknown";
 	}
+}
+
+/*	*	*	Node IDs	*	*	*	*	*/
+
+/*	Parses one decimal number with no leading zeros (RFC 9171
+ *	ipn ABNF).  Returns a pointer past it, or NULL.			*/
+
+static const char	*parseNbr(const char *p, uint64_t *v)
+{
+	uint64_t	n = 0;
+	const char	*start = p;
+
+	if (*p < '0' || *p > '9') return NULL;
+	if (*p == '0' && p[1] >= '0' && p[1] <= '9') return NULL;
+	while (*p >= '0' && *p <= '9')
+	{
+		if (n > (UINT64_MAX - (uint64_t) (*p - '0')) / 10)
+		{
+			return NULL;		/*	Overflow.	*/
+		}
+
+		n = n * 10 + (uint64_t) (*p - '0');
+		p++;
+	}
+
+	*v = n;
+	return p > start ? p : NULL;
+}
+
+/*	Kinds: 1 = ipn (alloc/node filled in), 2 = dtn (name points
+ *	into uri, nameLen set), 0 = not a node ID.			*/
+
+static int	parseNodeId(const char *uri, uint64_t *alloc, uint64_t *node,
+			const char **name, size_t *nameLen)
+{
+	uint64_t	n[3];
+	int		count = 0;
+	const char	*p;
+	const char	*slash;
+
+	if (uri == NULL) return 0;
+	if (strncasecmp(uri, "ipn:", 4) == 0)
+	{
+		p = uri + 4;
+		for (;;)
+		{
+			if (count == 3) return 0;
+			p = parseNbr(p, &n[count++]);
+			if (p == NULL) return 0;
+			if (*p == '\0') break;
+			if (*p++ != '.') return 0;
+		}
+
+		if (count < 2 || n[count - 1] != 0) return 0;
+		*alloc = (count == 3) ? n[0] : 0;
+		*node = n[count - 2];
+		if (*alloc == 0 && *node == 0) return 0;  /*	Null EID.	*/
+		return 1;
+	}
+
+	if (strncasecmp(uri, "dtn://", 6) == 0)
+	{
+		p = uri + 6;
+		slash = strchr(p, '/');
+		if (slash == NULL || slash == p || slash[1] != '\0') return 0;
+		for (; p < slash; p++)
+		{
+			if (*p <= ' ' || *p == 0x7f) return 0;
+		}
+
+		*name = uri + 6;
+		*nameLen = (size_t) (slash - *name);
+		return 2;
+	}
+
+	return 0;
+}
+
+int	tcp4cl_is_node_id(const char *uri)
+{
+	uint64_t	a, n;
+	const char	*name;
+	size_t		len;
+
+	return parseNodeId(uri, &a, &n, &name, &len) != 0;
+}
+
+int	tcp4cl_node_id_equal(const char *x, const char *y)
+{
+	uint64_t	ax = 0, nx = 0, ay = 0, ny = 0;
+	const char	*namex = NULL, *namey = NULL;
+	size_t		lenx = 0, leny = 0;
+	int		kx = parseNodeId(x, &ax, &nx, &namex, &lenx);
+	int		ky = parseNodeId(y, &ay, &ny, &namey, &leny);
+
+	if (kx == 0 || kx != ky) return 0;
+	if (kx == 1) return ax == ay && nx == ny;
+	return lenx == leny && memcmp(namex, namey, lenx) == 0;
+}
+
+int	tcp4cl_node_id_canonical(const char *uri, char *buf, size_t len)
+{
+	uint64_t	a = 0, n = 0;
+	const char	*name = NULL;
+	size_t		nameLen = 0;
+	int		r;
+
+	switch (parseNodeId(uri, &a, &n, &name, &nameLen))
+	{
+	case 1:
+		if (a == 0)
+		{
+			r = snprintf(buf, len, "ipn:%llu.0",
+					(unsigned long long) n);
+		}
+		else
+		{
+			r = snprintf(buf, len, "ipn:%llu.%llu.0",
+				(unsigned long long) a, (unsigned long long) n);
+		}
+
+		break;
+
+	case 2:
+		r = snprintf(buf, len, "dtn://%.*s/", (int) nameLen, name);
+		break;
+
+	default:
+		return -1;
+	}
+
+	return (r < 0 || (size_t) r >= len) ? -1 : 0;
 }

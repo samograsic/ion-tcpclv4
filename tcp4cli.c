@@ -46,9 +46,18 @@
 	definitions have a command to cite; outducts of this protocol
 	are drained by tcp4cli threads.
 
-	TLS (RFC 9174 section 4.4) is not implemented: CAN_TLS is
-	always advertised as 0, so sessions are only established in
-	plaintext with peers that do not require TLS.
+	TLS (RFC 9174 section 4.4, built when OpenSSL is available):
+	when a certificate is configured, CAN_TLS is advertised and,
+	if the peer also sets it, a TLS handshake (active entity as
+	client) follows the Contact Header exchange; SESS_INIT and
+	everything after it are then protected.  The peer certificate
+	is path-validated against the trust anchors and checked
+	against the RFC 9174 profile during the handshake; network-
+	level identifiers (DNS-ID, IPADDR-ID) are then checked if
+	policy asks, and the NODE-ID is checked against the peer's
+	SESS_INIT Node ID.  Since accepted sessions are bound to the
+	egress plan named by that Node ID, NODE-ID authentication is
+	what stops a peer from claiming another node's bundles.
 
 	Tunables (environment variables, read at start-up):
 
@@ -57,6 +66,29 @@
 		TCP4CL_TRANSFER_MRU	our Transfer MRU (1073741824)
 		TCP4CL_MAX_SEGMENT	largest segment we send (65536)
 		TCP4CL_DEBUG		1 = verbose memos
+
+		TCP4CL_TLS_CERT		our certificate chain (PEM);
+					setting it enables TLS
+		TCP4CL_TLS_KEY		our private key (PEM; default:
+					read from TCP4CL_TLS_CERT)
+		TCP4CL_TLS_CA		trust anchors: PEM file or
+					hashed directory (default:
+					system store)
+		TCP4CL_TLS_REQUIRE	1 = refuse sessions without TLS
+					("Contact Failure"); default 1
+					when a certificate is set, as
+					RFC 9174 4.3 recommends
+		TCP4CL_TLS_NODE_ID	NODE-ID policy: require
+					(default, RFC 9174 4.4.5),
+					optional (a mismatch still
+					fails), off
+		TCP4CL_TLS_NET_ID	DNS-ID/IPADDR-ID policy: off
+					(default, RFC 9174 4.4.5),
+					optional, require
+		TCP4CL_TLS_EKU		compat (default): an EKU must
+					allow id-kp-bundleSecurity or
+					the TLS role's purpose; strict:
+					id-kp-bundleSecurity only
 
 	Copyright (c) 2026.  Based on the structure of ION's tcpcli.c
 	(TCPCLv3) by Scott Burleigh, Jet Propulsion Laboratory.
@@ -75,6 +107,12 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+
+#ifdef TCP4CL_TLS
+#include "tcp4cl_tls.h"
+#include <openssl/err.h>
+#include <sys/stat.h>
+#endif
 
 #define	TCP4_DEFAULT_PORT	4556
 #define	TCP4_BUFSZ		(64 * 1024)
@@ -144,6 +182,24 @@ typedef struct session
 	int		wasOpen;	/*	Handshake completed.	*/
 	volatile int	cancelled;	/*	Abandon before open.	*/
 	volatile int	busy;		/*	Blocked in ION acq.	*/
+	int		rcvTimeout;	/*	Seconds; 0 = none.	*/
+
+	/*	TLS (RFC 9174 4.4).  When ssl is set, the socket is
+	 *	non-blocking and every SSL call is made under sslMutex
+	 *	(never held while waiting), so the receiver thread can
+	 *	read while a sender is blocked mid-segment.		*/
+
+	int		tls;		/*	TLS in use.		*/
+	int		nodeAuthenticated; /*	NODE-ID Success.	*/
+#ifdef TCP4CL_TLS
+	SSL		*ssl;
+	X509		*peerCert;
+	pthread_mutex_t	sslMutex;
+	int		tlsDead;	/*	A write failed: OpenSSL
+					 *	may hold a partial record,
+					 *	so never write again.
+					 *	Under sockMutex.	*/
+#endif
 
 	/*	Queued control messages (see CtlMsg).			*/
 
@@ -223,6 +279,28 @@ static uint64_t		gSegmentMru = 1048576;
 static uint64_t		gTransferMru = 1073741824ULL;
 static uint64_t		gMaxSegment = 65536;
 static int		gDebug;
+
+/*	TLS policy (see header comment).				*/
+
+#define POLICY_OFF	0
+#define POLICY_OPTIONAL	1
+#define POLICY_REQUIRE	2
+
+#ifdef TCP4CL_TLS
+static SSL_CTX		*gTlsCtx;	/*	NULL: TLS not offered.	*/
+#endif
+static int		gTlsRequire;
+static int		gNodeIdPolicy = POLICY_REQUIRE;
+static int		gNetIdPolicy = POLICY_OFF;
+
+static int	tlsConfigured(void)
+{
+#ifdef TCP4CL_TLS
+	return gTlsCtx != NULL;
+#else
+	return 0;
+#endif
+}
 
 /*	*	*	Utilities	*	*	*	*	*/
 
@@ -325,13 +403,16 @@ static void	describePeer(struct sockaddr *sa, char *buf, size_t len)
 	snprintf(buf, len, "%s:%d", addr, port);
 }
 
-static void	setRecvTimeout(int sock, int seconds)
+/*	Bounds each receive call (0 = wait indefinitely).		*/
+
+static void	setRecvTimeout(Session *s, int seconds)
 {
 	struct timeval	tv;
 
+	s->rcvTimeout = seconds;
 	tv.tv_sec = seconds;
 	tv.tv_usec = 0;
-	setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+	setsockopt(s->sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
 }
 
 static void	tuneSocket(int sock)
@@ -350,23 +431,152 @@ static void	tuneSocket(int sock)
 	setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 }
 
+#ifdef TCP4CL_TLS
+
+/*	One SSL_read or SSL_write under sslMutex.  The socket is
+ *	non-blocking, so the mutex is never held while waiting.
+ *	Returns the SSL call's result; *err gets SSL_get_error().	*/
+
+static int	tlsCall(Session *s, int writing, void *buf, size_t len,
+			int *err)
+{
+	int	n;
+	int	ilen = len > 0x40000000 ? 0x40000000 : (int) len;
+
+	pthread_mutex_lock(&s->sslMutex);
+	ERR_clear_error();
+	errno = 0;
+	n = writing ? SSL_write(s->ssl, buf, ilen)
+			: SSL_read(s->ssl, buf, ilen);
+	*err = (n > 0) ? SSL_ERROR_NONE : SSL_get_error(s->ssl, n);
+	if (*err != SSL_ERROR_NONE && *err != SSL_ERROR_WANT_READ
+	&& *err != SSL_ERROR_WANT_WRITE)
+	{
+		ERR_clear_error();	/*	Thread-local queue.	*/
+	}
+
+	pthread_mutex_unlock(&s->sslMutex);
+	return n;
+}
+
+/*	Waits up to 1 s for the socket condition an SSL call asked
+ *	for.  Returns -1 if the socket failed, else 0.  (Short slices:
+ *	the other thread's SSL calls may have consumed the event.)	*/
+
+static int	tlsWait(Session *s, int err)
+{
+	struct pollfd	pfd;
+
+	pfd.fd = s->sock;
+	pfd.events = (err == SSL_ERROR_WANT_WRITE) ? POLLOUT : POLLIN;
+	pfd.revents = 0;
+	if (poll(&pfd, 1, 1000) < 0 && errno != EINTR) return -1;
+	if (pfd.revents & (POLLERR | POLLNVAL)) return -1;
+	return 0;
+}
+
+/*	Receives some octets.  Returns the count, 0 on EOF (close_
+ *	notify or TCP close), -1 on error or receive timeout.		*/
+
+static ssize_t	tlsRecv(Session *s, void *buf, size_t len)
+{
+	time_t	start = time(NULL);
+	int	n;
+	int	err;
+
+	for (;;)
+	{
+		n = tlsCall(s, 0, buf, len, &err);
+		if (n > 0) return n;
+		switch (err)
+		{
+		case SSL_ERROR_WANT_READ:
+		case SSL_ERROR_WANT_WRITE:
+			break;
+
+		case SSL_ERROR_ZERO_RETURN:
+			return 0;
+
+		case SSL_ERROR_SYSCALL:
+			return (n == 0 && errno == 0) ? 0 : -1;
+
+		default:
+			return -1;
+		}
+
+		if (tlsWait(s, err) < 0) return -1;
+		if (s->rcvTimeout > 0 && time(NULL) - start >= s->rcvTimeout)
+		{
+			errno = ETIMEDOUT;
+			return -1;
+		}
+	}
+}
+
+/*	Writes a whole buffer; caller holds sockMutex.  Fails after
+ *	TCP4_SEND_TIMEOUT seconds without progress (cf. SO_SNDTIMEO
+ *	on plaintext sessions).  Returns 0 or -1.			*/
+
+static int	tlsSendAll(Session *s, const uint8_t *p, size_t len)
+{
+	time_t	progress = time(NULL);
+	int	n;
+	int	err;
+
+	while (len > 0)
+	{
+		n = tlsCall(s, 1, (void *) p, len, &err);
+		if (n > 0)
+		{
+			p += n;
+			len -= n;
+			progress = time(NULL);
+			continue;
+		}
+
+		if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE)
+		{
+			return -1;
+		}
+
+		if (tlsWait(s, err) < 0) return -1;
+		if (time(NULL) - progress >= TCP4_SEND_TIMEOUT) return -1;
+	}
+
+	return 0;
+}
+
+#endif	/*	TCP4CL_TLS					*/
+
+/*	Receives some octets: count, 0 on EOF, -1 on error/timeout.	*/
+
+static ssize_t	recvSome(Session *s, void *buf, size_t len)
+{
+	ssize_t	n;
+
+#ifdef TCP4CL_TLS
+	if (s->ssl) return tlsRecv(s, buf, len);
+#endif
+	do
+	{
+		n = recv(s->sock, buf, len, 0);
+	} while (n < 0 && errno == EINTR);
+
+	return n;
+}
+
 /*	Returns 1 on success, 0 on EOF, -1 on error/timeout.		*/
 
-static int	recvAll(int sock, void *buf, size_t len)
+static int	recvAll(Session *s, void *buf, size_t len)
 {
 	uint8_t	*p = buf;
 	ssize_t	n;
 
 	while (len > 0)
 	{
-		n = recv(sock, p, len, 0);
+		n = recvSome(s, p, len);
 		if (n == 0) return 0;
-		if (n < 0)
-		{
-			if (errno == EINTR) continue;
-			return -1;
-		}
-
+		if (n < 0) return -1;
 		p += n;
 		len -= n;
 	}
@@ -374,9 +584,9 @@ static int	recvAll(int sock, void *buf, size_t len)
 	return 1;
 }
 
-/*	Discards len octets from the socket.				*/
+/*	Discards len octets from the session.				*/
 
-static int	skipAll(int sock, uint64_t len, uint8_t *scratch)
+static int	skipAll(Session *s, uint64_t len, uint8_t *scratch)
 {
 	int	r;
 	size_t	chunk;
@@ -384,7 +594,7 @@ static int	skipAll(int sock, uint64_t len, uint8_t *scratch)
 	while (len > 0)
 	{
 		chunk = len > TCP4_BUFSZ ? TCP4_BUFSZ : (size_t) len;
-		r = recvAll(sock, scratch, chunk);
+		r = recvAll(s, scratch, chunk);
 		if (r < 1) return r;
 		len -= chunk;
 	}
@@ -406,6 +616,36 @@ static int	writeLocked(Session *s, const void *buf, size_t len,
 	int		flags = MSG_NOSIGNAL | (dontWait ? MSG_DONTWAIT : 0);
 
 	if (s->sock < 0) return -1;
+#ifdef TCP4CL_TLS
+	if (s->ssl)
+	{
+		if (s->tlsDead) return -1;
+
+		/*	Once SSL_write has accepted data it owns the
+		 *	record, so "don't wait" can only be decided up
+		 *	front: give up if the socket isn't writable.	*/
+
+		if (dontWait)
+		{
+			struct pollfd	pfd;
+
+			pfd.fd = s->sock;
+			pfd.events = POLLOUT;
+			pfd.revents = 0;
+			if (poll(&pfd, 1, 0) == 0) return 1;
+		}
+
+		if (tlsSendAll(s, p, len) < 0)
+		{
+			s->tlsDead = 1;
+			shutdown(s->sock, SHUT_RDWR);
+			return -1;
+		}
+
+		s->lastSend = time(NULL);
+		return 0;
+	}
+#endif
 	while (len > 0)
 	{
 		n = send(s->sock, p, len, flags);
@@ -1032,8 +1272,235 @@ static Session	*newSession(int sock, int active)
 	pthread_mutex_init(&s->plMutex, NULL);
 	pthread_mutex_init(&s->ctlMutex, NULL);
 	pthread_cond_init(&s->plCond, NULL);
+#ifdef TCP4CL_TLS
+	pthread_mutex_init(&s->sslMutex, NULL);
+#endif
 	return s;
 }
+
+/*	Releases everything newSession() and the receiver set up.	*/
+
+static void	freeSession(Session *s)
+{
+#ifdef TCP4CL_TLS
+	if (s->ssl) SSL_free(s->ssl);
+	if (s->peerCert) X509_free(s->peerCert);
+	pthread_mutex_destroy(&s->sslMutex);
+#endif
+	if (s->sock >= 0) close(s->sock);
+	pthread_mutex_destroy(&s->sockMutex);
+	pthread_mutex_destroy(&s->plMutex);
+	pthread_mutex_destroy(&s->ctlMutex);
+	pthread_cond_destroy(&s->plCond);
+	free(s);
+}
+
+#ifdef TCP4CL_TLS
+
+/*	Address of the other end of the TCP connection, as text, for
+ *	IPADDR-ID authentication.  IPv4-mapped IPv6 addresses are
+ *	reported as IPv4.						*/
+
+static int	peerAddress(int sock, char *buf, size_t len)
+{
+	struct sockaddr_storage	ss;
+	socklen_t		ssLen = sizeof ss;
+
+	if (getpeername(sock, (struct sockaddr *) &ss, &ssLen) < 0) return -1;
+	if (ss.ss_family == AF_INET)
+	{
+		struct sockaddr_in	*in = (struct sockaddr_in *) &ss;
+
+		return inet_ntop(AF_INET, &in->sin_addr, buf, len) ? 0 : -1;
+	}
+
+	if (ss.ss_family == AF_INET6)
+	{
+		struct sockaddr_in6	*in6 = (struct sockaddr_in6 *) &ss;
+
+		if (IN6_IS_ADDR_V4MAPPED(&in6->sin6_addr))
+		{
+			return inet_ntop(AF_INET, &in6->sin6_addr.s6_addr[12],
+					buf, len) ? 0 : -1;
+		}
+
+		return inet_ntop(AF_INET6, &in6->sin6_addr, buf, len)
+				? 0 : -1;
+	}
+
+	return -1;
+}
+
+/*	The DNS name the active entity resolved to reach its peer, or
+ *	"" if the outduct names an address literal.			*/
+
+static void	resolvedDnsName(Session *s, char *buf, size_t len)
+{
+	unsigned short	port;
+	struct in6_addr	a6;
+	struct in_addr	a4;
+
+	buf[0] = '\0';
+	if (!s->active || parseHostPort(s->target, buf, len, &port) < 0)
+	{
+		buf[0] = '\0';
+		return;
+	}
+
+	if (inet_pton(AF_INET, buf, &a4) == 1
+	|| inet_pton(AF_INET6, buf, &a6) == 1)
+	{
+		buf[0] = '\0';
+	}
+}
+
+/*	RFC 9174 4.4.3: TLS handshake immediately after the Contact
+ *	Header exchange, active entity as client.  Then network-level
+ *	authentication (4.4.4.2) per policy.  Returns 0 on success; on
+ *	a handshake failure the TCP connection is simply closed
+ *	(-1); on an authentication failure SESS_TERM (Contact Failure)
+ *	is sent within TLS first (-1).					*/
+
+static int	startTls(Session *s)
+{
+	char	dns[MAX_CL_DUCT_NAME_LEN + 1];
+	char	addr[INET6_ADDRSTRLEN];
+	char	why[300];
+	char	certId[256];
+	int	flags;
+	int	waited = 0;
+	int	r;
+	int	err;
+	int	auth;
+	time_t	start = time(NULL);
+
+	resolvedDnsName(s, dns, sizeof dns);
+	if (peerAddress(s->sock, addr, sizeof addr) < 0) addr[0] = '\0';
+
+	/*	From here on the socket is non-blocking; all waiting
+	 *	is done in poll() (see tlsCall).			*/
+
+	flags = fcntl(s->sock, F_GETFL, 0);
+	if (flags < 0 || fcntl(s->sock, F_SETFL, flags | O_NONBLOCK) < 0)
+	{
+		return -1;
+	}
+
+	s->ssl = tcp4tls_new(gTlsCtx, s->sock, s->active,
+			dns[0] ? dns : NULL);
+	if (s->ssl == NULL)
+	{
+		note("[?] tcp4cli can't create TLS connection for %s",
+				s->remote);
+		return -1;
+	}
+
+	for (;;)
+	{
+		pthread_mutex_lock(&s->sslMutex);
+		ERR_clear_error();
+		errno = 0;
+		r = SSL_do_handshake(s->ssl);
+		err = (r == 1) ? SSL_ERROR_NONE : SSL_get_error(s->ssl, r);
+		if (err != SSL_ERROR_NONE && err != SSL_ERROR_WANT_READ
+		&& err != SSL_ERROR_WANT_WRITE)
+		{
+			tcp4tls_last_error(s->ssl, why, sizeof why);
+		}
+
+		pthread_mutex_unlock(&s->sslMutex);
+		if (r == 1) break;
+		if (err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE)
+		{
+			note("[?] tcp4cli TLS handshake with %s failed: %s",
+					s->remote, why);
+			return -1;
+		}
+
+		waited = (int) (time(NULL) - start);
+		if (!gRunning || s->cancelled || waited >= TCP4_CONTACT_TIMEOUT
+		|| tlsWait(s, err) < 0)
+		{
+			note("[?] tcp4cli TLS handshake with %s %s.", s->remote,
+				waited >= TCP4_CONTACT_TIMEOUT ? "timed out"
+				: "abandoned");
+			return -1;
+		}
+	}
+
+	s->tls = 1;
+	s->peerCert = tcp4tls_peer_cert(s->ssl);
+	tcp4tls_cert_node_id(s->peerCert, certId, sizeof certId);
+	note("[i] tcp4cli TLS with %s: %s, %s, peer certificate %s%s",
+		s->remote, SSL_get_version(s->ssl),
+		SSL_get_cipher_name(s->ssl),
+		s->peerCert ? "for " : "not supplied",
+		s->peerCert ? (certId[0] ? certId : "<no NODE-ID>") : "");
+	if (gNetIdPolicy == POLICY_OFF) return 0;
+	auth = tcp4tls_auth_network(s->peerCert, dns[0] ? dns : NULL,
+			addr[0] ? addr : NULL);
+	if (auth == TCP4TLS_AUTH_SUCCESS
+	|| (auth == TCP4TLS_AUTH_ABSENT && gNetIdPolicy != POLICY_REQUIRE))
+	{
+		DEBUG("[i] tcp4cli %s network-level authentication: %s",
+				s->remote, tcp4tls_auth_name(auth));
+		return 0;
+	}
+
+	note("[?] tcp4cli %s network-level authentication (%s%s%s): %s.",
+		s->remote, dns[0] ? dns : "", dns[0] && addr[0] ? ", " : "",
+		addr, tcp4tls_auth_name(auth));
+	oK(sendTerm(s, 0, TCP4CL_TERM_CONTACT_FAILURE, 1));
+	return -1;
+}
+
+/*	RFC 9174 4.4.4.3: NODE-ID authentication of the peer's
+ *	SESS_INIT Node ID.  Returns 0 if policy accepts the result.	*/
+
+static int	authenticateNodeId(Session *s, const char *nodeId)
+{
+	int	auth;
+
+	if (!s->tls || gNodeIdPolicy == POLICY_OFF) return 0;
+	auth = tcp4tls_auth_node_id(s->peerCert, nodeId);
+	if (auth == TCP4TLS_AUTH_SUCCESS)
+	{
+		s->nodeAuthenticated = 1;
+		DEBUG("[i] tcp4cli %s authenticated as %s", s->remote, nodeId);
+		return 0;
+	}
+
+	if (auth == TCP4TLS_AUTH_ABSENT && gNodeIdPolicy == POLICY_OPTIONAL)
+	{
+		note("[i] tcp4cli %s: Node ID %s not authenticated (no \
+NODE-ID in certificate).", s->remote, nodeId[0] ? nodeId : "<none>");
+		return 0;
+	}
+
+	note("[?] tcp4cli %s: NODE-ID authentication of %s: %s.", s->remote,
+			nodeId[0] ? nodeId : "<none>", tcp4tls_auth_name(auth));
+	return -1;
+}
+
+/*	Sends the TLS closure alert (RFC 9174 4.4, figure 17) after a
+ *	SESS_TERM we sent, unless a writer is busy.  Never blocks.	*/
+
+static void	closeTls(Session *s)
+{
+	if (s->ssl == NULL || s->sock < 0) return;
+	if (pthread_mutex_trylock(&s->sockMutex) != 0) return;
+	if (s->sentTerm && !s->tlsDead)
+	{
+		pthread_mutex_lock(&s->sslMutex);
+		oK(SSL_shutdown(s->ssl));
+		ERR_clear_error();
+		pthread_mutex_unlock(&s->sslMutex);
+	}
+
+	pthread_mutex_unlock(&s->sockMutex);
+}
+
+#endif	/*	TCP4CL_TLS					*/
 
 static int	connectTo(Session *s)
 {
@@ -1136,10 +1603,10 @@ static int	recvSessInit(Session *s, Tcp4SessInit *si, uint8_t *scratch)
 	uint16_t	keep;
 
 	memset(si, 0, sizeof *si);
-	if (recvAll(s->sock, fixed, 1) < 1) return -1;
+	if (recvAll(s, fixed, 1) < 1) return -1;
 	if (fixed[0] == TCP4CL_SESS_TERM)
 	{
-		if (recvAll(s->sock, tail, 2) == 1)
+		if (recvAll(s, tail, 2) == 1)
 		{
 			note("[?] tcp4cli %s terminated session during \
 negotiation: %s", s->remote, tcp4cl_term_reason_name(tail[1]));
@@ -1155,7 +1622,7 @@ negotiation: %s", s->remote, tcp4cl_term_reason_name(tail[1]));
 		return -1;
 	}
 
-	if (recvAll(s->sock, fixed + 1, sizeof fixed - 1) < 1) return -1;
+	if (recvAll(s, fixed + 1, sizeof fixed - 1) < 1) return -1;
 	keep = tcp4cl_get_u16(fixed + 1);
 	si->keepalive = keep;
 	si->segmentMru = tcp4cl_get_u64(fixed + 3);
@@ -1164,8 +1631,8 @@ negotiation: %s", s->remote, tcp4cl_term_reason_name(tail[1]));
 	if (idLen >= sizeof si->nodeId)
 	{
 		si->nodeIdTruncated = 1;
-		if (recvAll(s->sock, si->nodeId, sizeof si->nodeId - 1) < 1
-		|| skipAll(s->sock, idLen - (sizeof si->nodeId - 1),
+		if (recvAll(s, si->nodeId, sizeof si->nodeId - 1) < 1
+		|| skipAll(s, idLen - (sizeof si->nodeId - 1),
 				scratch) < 1)
 		{
 			return -1;
@@ -1175,7 +1642,7 @@ negotiation: %s", s->remote, tcp4cl_term_reason_name(tail[1]));
 	}
 	else
 	{
-		if (idLen > 0 && recvAll(s->sock, si->nodeId, idLen) < 1)
+		if (idLen > 0 && recvAll(s, si->nodeId, idLen) < 1)
 		{
 			return -1;
 		}
@@ -1183,7 +1650,7 @@ negotiation: %s", s->remote, tcp4cl_term_reason_name(tail[1]));
 		si->nodeId[idLen] = '\0';
 	}
 
-	if (recvAll(s->sock, extLenBuf, 4) < 1) return -1;
+	if (recvAll(s, extLenBuf, 4) < 1) return -1;
 	extLen = tcp4cl_get_u32(extLenBuf);
 	if (extLen > TCP4_MAX_EXT_LEN)
 	{
@@ -1194,7 +1661,7 @@ negotiation: %s", s->remote, tcp4cl_term_reason_name(tail[1]));
 
 	if (extLen > 0)
 	{
-		if (recvAll(s->sock, scratch, extLen) < 1) return -1;
+		if (recvAll(s, scratch, extLen) < 1) return -1;
 		if (tcp4cl_parse_sess_exts(scratch, extLen, si) < 0)
 		{
 			note("[?] tcp4cli malformed SESS_INIT extensions \
@@ -1205,6 +1672,8 @@ from %s", s->remote);
 
 	return 1;
 }
+
+static int	peerIsPlannedNode(Session *s);
 
 /*	Performs the contact header exchange and session parameter
  *	negotiation (RFC 9174 sections 4.2-4.7).  Returns 0 on
@@ -1220,8 +1689,13 @@ static int	negotiate(Session *s, uint8_t *scratch)
 	Tcp4SessInit	si;
 	int		r;
 
-	setRecvTimeout(s->sock, TCP4_CONTACT_TIMEOUT);
-	tcp4cl_encode_contact(ours, 0);
+	int		canTls = 0;
+
+#ifdef TCP4CL_TLS
+	canTls = (gTlsCtx != NULL);
+#endif
+	setRecvTimeout(s, TCP4_CONTACT_TIMEOUT);
+	tcp4cl_encode_contact(ours, canTls);
 	if (s->active)
 	{
 		/*	Active entity SHALL send its header first.	*/
@@ -1229,7 +1703,7 @@ static int	negotiate(Session *s, uint8_t *scratch)
 		if (sendMsg(s, ours, sizeof ours) < 0) return -1;
 	}
 
-	if (recvAll(s->sock, theirs, sizeof theirs) < 1)
+	if (recvAll(s, theirs, sizeof theirs) < 1)
 	{
 		note("[?] tcp4cli no contact header from %s", s->remote);
 		return -1;
@@ -1264,11 +1738,32 @@ static int	negotiate(Session *s, uint8_t *scratch)
 		if (sendMsg(s, ours, sizeof ours) < 0) return -1;
 	}
 
-	if (theirs[5] & TCP4CL_CONTACT_CAN_TLS)
+	/*	RFC 9174 4.3: Enable TLS is the AND of both CAN_TLS
+	 *	flags; if policy finds the result unacceptable the
+	 *	session is terminated with "Contact Failure".		*/
+
+	if (!(canTls && (theirs[5] & TCP4CL_CONTACT_CAN_TLS)))
 	{
-		DEBUG("[i] tcp4cli %s offers TLS; not supported, continuing \
-without TLS.", s->remote);
+		if (gTlsRequire)
+		{
+			note("[?] tcp4cli %s %s TLS, which our policy \
+requires.", s->remote, canTls ? "does not offer" : "cannot use");
+			oK(sendTerm(s, 0, TCP4CL_TERM_CONTACT_FAILURE, 1));
+			return -1;
+		}
+
+		if (canTls)
+		{
+			note("[i] tcp4cli %s does not offer TLS; session is \
+NOT secured.", s->remote);
+		}
 	}
+#ifdef TCP4CL_TLS
+	else if (startTls(s) < 0)
+	{
+		return -1;
+	}
+#endif
 
 	initLen = tcp4cl_encode_sess_init(init, sizeof init, gKeepalive,
 			gSegmentMru, gTransferMru, gNodeId);
@@ -1276,8 +1771,28 @@ without TLS.", s->remote);
 	r = recvSessInit(s, &si, scratch);
 	if (r < 1) return -1;
 
+#ifdef TCP4CL_TLS
+	/*	RFC 9174 4.4.4.3: before session parameter negotiation.	*/
+
+	if (authenticateNodeId(s, si.nodeIdTruncated ? "" : si.nodeId) < 0)
+	{
+		oK(sendTerm(s, 0, TCP4CL_TERM_CONTACT_FAILURE, 1));
+		return -1;
+	}
+#endif
 	istrcpy(s->peerNodeId, si.nodeIdTruncated ? "" : si.nodeId,
 			sizeof s->peerNodeId);
+	if (s->nodeAuthenticated && s->active && !peerIsPlannedNode(s))
+	{
+		/*	The peer has proven it is some other node: it
+		 *	must not receive this plan's bundles.  (Without
+		 *	authentication bindSession() only warns.)	*/
+
+		note("[?] tcp4cli %s authenticated as %s, which is not the \
+node its egress plan is for; ending session.", s->remote, s->peerNodeId);
+		oK(sendTerm(s, 0, TCP4CL_TERM_CONTACT_FAILURE, 1));
+		return -1;
+	}
 	if (si.unknownCriticalExt)
 	{
 		note("[?] tcp4cli %s sent an unknown critical session \
@@ -1296,10 +1811,11 @@ extension.", s->remote);
 	s->keepalive = si.keepalive < gKeepalive ? si.keepalive : gKeepalive;
 	s->peerSegMru = si.segmentMru;
 	s->peerXferMru = si.transferMru;
-	setRecvTimeout(s->sock, 0);
-	note("[i] tcp4cli session %s %s (node %s): keepalive %us, peer \
+	setRecvTimeout(s, 0);
+	note("[i] tcp4cli session %s %s (node %s%s): keepalive %us, peer \
 segment MRU %llu, transfer MRU %llu", s->active ? "to" : "from",
 		s->remote, s->peerNodeId[0] ? s->peerNodeId : "<none>",
+		s->tls ? ", TLS" : "",
 		s->keepalive, (unsigned long long) s->peerSegMru,
 		(unsigned long long) s->peerXferMru);
 	return 0;
@@ -1309,8 +1825,18 @@ segment MRU %llu, transfer MRU %llu", s->active ? "to" : "from",
 
 static int	planEidFor(const char *nodeId, char *buf, size_t len)
 {
-	size_t	n = strlen(nodeId);
+	char	canon[MAX_EID_LEN];
+	size_t	n;
 
+	/*	"IPN:0.5.0" and "ipn:5.0" are the same node: use one
+	 *	plan name for both.					*/
+
+	if (tcp4cl_node_id_canonical(nodeId, canon, sizeof canon) == 0)
+	{
+		nodeId = canon;
+	}
+
+	n = strlen(nodeId);
 	if (n == 0 || n + 3 > len) return -1;
 	if (strncmp(nodeId, "ipn:", 4) == 0)
 	{
@@ -1330,6 +1856,23 @@ static int	planEidFor(const char *nodeId, char *buf, size_t len)
 	}
 
 	return -1;
+}
+
+/*	For a session we initiated: 1 unless the peer's Node ID names
+ *	a node other than the one its link's egress plan is for (0).	*/
+
+static int	peerIsPlannedNode(Session *s)
+{
+	char	want[MAX_EID_LEN];
+	char	got[MAX_EID_LEN];
+
+	pthread_mutex_lock(&gLock);
+	istrcpy(want, s->link ? s->link->planEid : "", sizeof want);
+	pthread_mutex_unlock(&gLock);
+	if (want[0] == '\0' || s->peerNodeId[0] == '\0') return 1;
+	if (tcp4cl_node_id_equal(s->peerNodeId, want)) return 1;
+	return planEidFor(s->peerNodeId, got, sizeof got) == 0
+			&& strcmp(got, want) == 0;
 }
 
 static Link	*findLinkByDuct(const char *ductName)
@@ -1467,6 +2010,20 @@ it will carry inbound bundles only.", s->remote);
 		return;
 	}
 
+	/*	When NODE-ID authentication is required, an accepted
+	 *	session whose Node ID is unauthenticated (plaintext,
+	 *	TCP4CL_TLS_REQUIRE=0) must not receive any node's
+	 *	bundles: it could be claiming to be anyone.		*/
+
+	if (tlsConfigured() && gNodeIdPolicy == POLICY_REQUIRE
+	&& !s->nodeAuthenticated)
+	{
+		note("[?] tcp4cli session from %s claims node %s without \
+authentication; it will carry inbound bundles only.", s->remote,
+				s->peerNodeId);
+		return;
+	}
+
 	/*	Reuse an existing link to this node if possible.  The
 	 *	plans may have changed since the last periodic scan
 	 *	(e.g., ipnadmin runs after bpadmin starts us), so scan
@@ -1554,12 +2111,12 @@ static int	handleSegment(Session *s, AcqWorkArea *work, uint8_t *buf)
 	size_t		chunk;
 	int		r;
 
-	if ((r = recvAll(s->sock, fixed, sizeof fixed)) < 1) return r;
+	if ((r = recvAll(s, fixed, sizeof fixed)) < 1) return r;
 	flags = fixed[0];
 	id = tcp4cl_get_u64(fixed + 1);
 	if (flags & TCP4CL_SEG_START)
 	{
-		if ((r = recvAll(s->sock, lenBuf, 4)) < 1) return r;
+		if ((r = recvAll(s, lenBuf, 4)) < 1) return r;
 		extLen = tcp4cl_get_u32(lenBuf);
 		if (extLen > TCP4_MAX_EXT_LEN)
 		{
@@ -1570,7 +2127,7 @@ static int	handleSegment(Session *s, AcqWorkArea *work, uint8_t *buf)
 
 		if (extLen > 0)
 		{
-			if ((r = recvAll(s->sock, buf, extLen)) < 1) return r;
+			if ((r = recvAll(s, buf, extLen)) < 1) return r;
 			if (tcp4cl_parse_xfer_exts(buf, extLen, &declaredLen,
 					&unknownCrit) < 0)
 			{
@@ -1579,7 +2136,7 @@ static int	handleSegment(Session *s, AcqWorkArea *work, uint8_t *buf)
 		}
 	}
 
-	if ((r = recvAll(s->sock, lenBuf, 8)) < 1) return r;
+	if ((r = recvAll(s, lenBuf, 8)) < 1) return r;
 	dataLen = tcp4cl_get_u64(lenBuf);
 	if (dataLen > gSegmentMru)
 	{
@@ -1652,7 +2209,7 @@ without END.", (unsigned long long) s->inXferId, sessTag(s));
 	while (remaining > 0)
 	{
 		chunk = remaining > TCP4_BUFSZ ? TCP4_BUFSZ : remaining;
-		if ((r = recvAll(s->sock, buf, chunk)) < 1) return r;
+		if ((r = recvAll(s, buf, chunk)) < 1) return r;
 		s->lastRecv = time(NULL);	/*	Data is arriving.	*/
 		remaining -= chunk;
 		if (!accept) continue;
@@ -1757,7 +2314,7 @@ static int	handleAck(Session *s)
 	int		report = 0;
 	int		r;
 
-	if ((r = recvAll(s->sock, body, sizeof body)) < 1) return r;
+	if ((r = recvAll(s, body, sizeof body)) < 1) return r;
 	flags = body[0];
 	id = tcp4cl_get_u64(body + 1);
 	acked = tcp4cl_get_u64(body + 9);
@@ -1801,7 +2358,7 @@ static int	handleRefuse(Session *s)
 	int		report = 0;
 	int		r;
 
-	if ((r = recvAll(s->sock, body, sizeof body)) < 1) return r;
+	if ((r = recvAll(s, body, sizeof body)) < 1) return r;
 	reason = body[0];
 	id = tcp4cl_get_u64(body + 1);
 
@@ -1835,7 +2392,7 @@ static int	handleTerm(Session *s)
 	uint8_t	body[2];
 	int	r;
 
-	if ((r = recvAll(s->sock, body, 2)) < 1) return r;
+	if ((r = recvAll(s, body, 2)) < 1) return r;
 	s->recvTerm = 1;
 	note("[i] tcp4cli received SESS_TERM%s (%s) from %s",
 			(body[0] & TCP4CL_TERM_REPLY) ? " reply" : "",
@@ -1854,7 +2411,7 @@ static int	handleReject(Session *s)
 	uint8_t	body[2];
 	int	r;
 
-	if ((r = recvAll(s->sock, body, 2)) < 1) return r;
+	if ((r = recvAll(s, body, 2)) < 1) return r;
 	note("[?] tcp4cli %s rejected our %s message (reason %u).",
 			sessTag(s), tcp4cl_msg_name(body[1]), body[0]);
 	return 1;
@@ -1883,7 +2440,7 @@ static void	messageLoop(Session *s, AcqWorkArea *work, uint8_t *buf)
 
 	while (gRunning)
 	{
-		r = recvAll(s->sock, &type, 1);
+		r = recvAll(s, &type, 1);
 		if (r < 1) break;
 		s->lastRecv = time(NULL);
 		switch (type)
@@ -2012,6 +2569,9 @@ done:
 	pthread_mutex_lock(&gLock);
 	setState(s, S_CLOSED);
 	pthread_mutex_unlock(&gLock);
+#ifdef TCP4CL_TLS
+	closeTls(s);
+#endif
 	abortSocket(s);
 	if (buf) free(buf);
 	s->receiverDone = 1;
@@ -2036,11 +2596,8 @@ static Session	*launchSession(int sock, int active, Link *link)
 			"tcp4cli_receiver"))
 	{
 		putSysErrmsg("tcp4cli can't start receiver thread.", NULL);
-		pthread_mutex_destroy(&s->sockMutex);
-		pthread_mutex_destroy(&s->plMutex);
-		pthread_mutex_destroy(&s->ctlMutex);
-		pthread_cond_destroy(&s->plCond);
-		free(s);
+		s->sock = -1;		/*	Caller closes it.	*/
+		freeSession(s);
 		return NULL;
 	}
 
@@ -2274,12 +2831,7 @@ static void	destroySession(Session *s)
 	if (s->hasReceiver) pthread_join(s->receiver, NULL);
 	failPipeline(s);
 	if (s->hasAttendant) ionStopAttendant(&s->attendant);
-	if (s->sock >= 0) close(s->sock);
-	pthread_mutex_destroy(&s->sockMutex);
-	pthread_mutex_destroy(&s->plMutex);
-	pthread_mutex_destroy(&s->ctlMutex);
-	pthread_cond_destroy(&s->plCond);
-	free(s);
+	freeSession(s);
 }
 
 /*	One pass of periodic housekeeping.  Runs only on the main
@@ -2302,9 +2854,11 @@ static void	tick(int doRescan)
 	Session		*idleList[MAX_DEFERRED];
 	Session		*endList[MAX_DEFERRED];
 	Session		*flushList[MAX_DEFERRED];
+	Session		*closeList[MAX_DEFERRED];
 	Link		*stopping[MAX_DEFERRED];
 	Link		*doomed[MAX_DEFERRED];
 	int		nDead = 0, nKa = 0, nIdle = 0, nEnd = 0, nFlush = 0;
+	int		nClose = 0;
 	int		nStopping = 0, nDoomed = 0;
 	int		i;
 	int		hasOpen;
@@ -2353,9 +2907,15 @@ static void	tick(int doRescan)
 			pthread_mutex_lock(&s->plMutex);
 			hasOpen = s->plCount > 0;
 			pthread_mutex_unlock(&s->plMutex);
-			if ((!hasOpen && !s->inXferActive && s->recvTerm
-				&& s->sentTerm)
-			|| now - s->stateSince > TCP4_ENDING_TIMEOUT)
+			if (!hasOpen && !s->inXferActive && s->recvTerm
+				&& s->sentTerm && nClose < MAX_DEFERRED)
+			{
+				/*	Graceful end: TLS closure alert
+				 *	first, outside gLock.		*/
+
+				closeList[nClose++] = s;
+			}
+			else if (now - s->stateSince > TCP4_ENDING_TIMEOUT)
 			{
 				abortSocket(s);
 			}
@@ -2472,6 +3032,14 @@ static void	tick(int doRescan)
 	pthread_mutex_unlock(&gLock);
 
 	/*	Socket writes, never blocking this thread.		*/
+
+	for (i = 0; i < nClose; i++)
+	{
+#ifdef TCP4CL_TLS
+		closeTls(closeList[i]);
+#endif
+		abortSocket(closeList[i]);
+	}
 
 	for (i = 0; i < nFlush; i++) flushCtl(flushList[i]);
 	for (i = 0; i < nKa; i++)
@@ -2632,6 +3200,121 @@ static void	shutDown(void)
 	}
 }
 
+/*	*	*	TLS configuration	*	*	*	*/
+
+/*	Parses an "off|optional|require" setting.  Returns -1 if the
+ *	value is not one of those.					*/
+
+static int	envPolicy(const char *name, int dflt)
+{
+	char	*v = getenv(name);
+
+	if (v == NULL || *v == '\0') return dflt;
+	if (strcmp(v, "off") == 0) return POLICY_OFF;
+	if (strcmp(v, "optional") == 0) return POLICY_OPTIONAL;
+	if (strcmp(v, "require") == 0) return POLICY_REQUIRE;
+	putErrmsg("tcp4cli: setting must be off, optional or require.", name);
+	return -1;
+}
+
+/*	Reads TCP4CL_TLS_* (see header comment).  Returns 0, or -1 if
+ *	the configuration is unusable (the daemon then refuses to run
+ *	rather than silently running without the security asked for).	*/
+
+static int	configureTls(void)
+{
+	char	*cert = getenv("TCP4CL_TLS_CERT");
+	char	*req = getenv("TCP4CL_TLS_REQUIRE");
+	int	haveCert = (cert && *cert);
+
+	if (req && *req && strcmp(req, "0") != 0 && strcmp(req, "1") != 0)
+	{
+		putErrmsg("tcp4cli: TCP4CL_TLS_REQUIRE must be 0 or 1.", req);
+		return -1;
+	}
+
+	gTlsRequire = req && *req ? (strcmp(req, "1") == 0) : haveCert;
+	gNodeIdPolicy = envPolicy("TCP4CL_TLS_NODE_ID", POLICY_REQUIRE);
+	gNetIdPolicy = envPolicy("TCP4CL_TLS_NET_ID", POLICY_OFF);
+	if (gNodeIdPolicy < 0 || gNetIdPolicy < 0) return -1;
+	if (gTlsRequire && !haveCert)
+	{
+		putErrmsg("tcp4cli: TCP4CL_TLS_REQUIRE needs TCP4CL_TLS_CERT.",
+				NULL);
+		return -1;
+	}
+
+	if (!haveCert) return 0;
+#ifndef TCP4CL_TLS
+	putErrmsg("tcp4cli was built without TLS support (OpenSSL); \
+unset TCP4CL_TLS_CERT or rebuild.", cert);
+	return -1;
+#else
+	{
+		Tcp4TlsConfig	cfg;
+		char		err[300];
+		char		*ca = getenv("TCP4CL_TLS_CA");
+		char		*eku = getenv("TCP4CL_TLS_EKU");
+		char		*key = getenv("TCP4CL_TLS_KEY");
+		char		ownId[256];
+		struct stat	st;
+
+		memset(&cfg, 0, sizeof cfg);
+		cfg.certFile = cert;
+		cfg.keyFile = (key && *key) ? key : NULL;
+		if (ca && *ca)
+		{
+			if (stat(ca, &st) == 0 && S_ISDIR(st.st_mode))
+			{
+				cfg.caPath = ca;
+			}
+			else
+			{
+				cfg.caFile = ca;
+			}
+		}
+
+		if (eku && *eku && strcmp(eku, "strict") != 0
+		&& strcmp(eku, "compat") != 0)
+		{
+			putErrmsg("tcp4cli: TCP4CL_TLS_EKU must be compat or \
+strict.", eku);
+			return -1;
+		}
+
+		cfg.strictEku = (eku && strcmp(eku, "strict") == 0);
+		gTlsCtx = tcp4tls_ctx_new(&cfg, err, sizeof err);
+		if (gTlsCtx == NULL)
+		{
+			putErrmsg("tcp4cli: TLS setup failed.", err);
+			return -1;
+		}
+
+		tcp4tls_cert_node_id(SSL_CTX_get0_certificate(gTlsCtx), ownId,
+				sizeof ownId);
+		if (ownId[0] == '\0')
+		{
+			note("[?] tcp4cli: our TLS certificate has no NODE-ID \
+(RFC 9174 4.4.2); peers requiring node authentication will refuse us.");
+		}
+		else if (!tcp4cl_node_id_equal(ownId, gNodeId))
+		{
+			note("[?] tcp4cli: our TLS certificate's NODE-ID %s is \
+not our node ID %s.", ownId, gNodeId);
+		}
+
+		note("[i] tcp4cli TLS %s; NODE-ID authentication %s, \
+network-level %s, EKU %s.", gTlsRequire ? "required" : "offered",
+			gNodeIdPolicy == POLICY_REQUIRE ? "required"
+			: gNodeIdPolicy == POLICY_OPTIONAL ? "optional" : "off",
+			gNetIdPolicy == POLICY_REQUIRE ? "required"
+			: gNetIdPolicy == POLICY_OPTIONAL ? "optional" : "off",
+			cfg.strictEku ? "strict" : "compat");
+		return 0;
+	}
+#endif
+}
+
 /*	*	*	Main	*	*	*	*	*	*/
 
 #if defined (ION_LWT)
@@ -2710,6 +3393,12 @@ int	main(int argc, char *argv[])
 	isprintf(gNodeId, sizeof gNodeId, "ipn:" UVAST_FIELDSPEC ".0",
 			getOwnNodeNbr());
 #endif
+
+	if (configureTls() < 0)
+	{
+		bp_detach();
+		return 1;
+	}
 
 	gListenSock = openListener(ductName);
 	if (gListenSock < 0)

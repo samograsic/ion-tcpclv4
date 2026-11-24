@@ -204,6 +204,27 @@ extern const char	*tcp4cl_msg_name(uint8_t type);
 extern const char	*tcp4cl_term_reason_name(uint8_t reason);
 extern const char	*tcp4cl_refuse_reason_name(uint8_t reason);
 
+/*	Node IDs (RFC 9171 section 4.2.5.2, RFC 9758), as used for
+ *	NODE-ID certificate authentication (RFC 9174 section 4.4.1).
+ *
+ *	tcp4cl_is_node_id returns 1 if uri is a node ID: "ipn:N.0" or
+ *	"ipn:A.N.0" (decimal, no leading zeros) or "dtn://name/".
+ *
+ *	tcp4cl_node_id_equal returns 1 if a and b are both node IDs
+ *	that name the same node after scheme-based normalization
+ *	(case-insensitive scheme; "ipn:N.0" == "ipn:0.N.0").		*/
+
+extern int	tcp4cl_is_node_id(const char *uri);
+extern int	tcp4cl_node_id_equal(const char *a, const char *b);
+
+/*	Writes the normalized form of a node ID ("ipn:N.0" when the
+ *	allocator is 0, "ipn:A.N.0" otherwise, "dtn://name/") into
+ *	buf.  Returns 0, or -1 if uri is not a node ID or buf is too
+ *	small.								*/
+
+extern int	tcp4cl_node_id_canonical(const char *uri, char *buf,
+			size_t len);
+
 #ifdef __cplusplus
 }
 #endif

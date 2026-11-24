@@ -39,17 +39,27 @@ $(ION_STAMP):
 LDFLAGS += -L$(ION_LIB) -Wl,-rpath,$(ION_LIB)
 LIBS     = -lbp -lici -lpthread -lm -lrt
 
+# TLS (RFC 9174 4.4) needs OpenSSL >= 1.1.1: on by default when its headers
+# are found; TLS=0 builds without it, TLS=1 insists on it.
+TLS ?= $(shell $(CC) -E -include openssl/ssl.h -x c /dev/null >/dev/null 2>&1 \
+           && echo 1 || echo 0)
+ifeq ($(TLS),1)
+CFLAGS  += -DTCP4CL_TLS
+LIBS    += -lssl -lcrypto
+TLS_OBJ  = tcp4cl_tls.o
+endif
+
 PROGRAMS = tcp4cli tcp4clo
 
 all: $(PROGRAMS)
 
-tcp4cli: tcp4cli.o tcp4cl_proto.o
+tcp4cli: tcp4cli.o tcp4cl_proto.o $(TLS_OBJ)
 	$(CC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
 tcp4clo: tcp4clo.o
 	$(CC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
-tcp4cli.o: tcp4cli.c tcp4cl.h $(ION_STAMP)
+tcp4cli.o: tcp4cli.c tcp4cl.h tcp4cl_tls.h $(ION_STAMP) .tls-$(TLS)
 	$(CC) $(CFLAGS) $(ION_INC) -c $< -o $@
 
 tcp4clo.o: tcp4clo.c $(ION_STAMP)
@@ -58,6 +68,14 @@ tcp4clo.o: tcp4clo.c $(ION_STAMP)
 # The protocol layer has no ION dependencies.
 tcp4cl_proto.o: tcp4cl_proto.c tcp4cl.h
 	$(CC) $(CFLAGS) -I. -c $< -o $@
+
+tcp4cl_tls.o: tcp4cl_tls.c tcp4cl_tls.h tcp4cl.h
+	$(CC) $(CFLAGS) -I. -c $< -o $@
+
+# Rebuild tcp4cli.o when TLS is switched on or off.
+.tls-$(TLS):
+	rm -f .tls-* tcp4cli.o
+	touch $@
 
 # Unit tests for the wire format (no ION needed).
 tests/test_proto: tests/test_proto.c tcp4cl_proto.c tcp4cl.h
@@ -74,6 +92,6 @@ install: $(PROGRAMS) tests/bigecho
 	install -m 755 $(PROGRAMS) tests/bigecho $(PREFIX)/bin/
 
 clean:
-	rm -f *.o .ion-src.* $(PROGRAMS) tests/test_proto tests/bigecho
+	rm -f *.o .ion-src.* .tls-* $(PROGRAMS) tests/test_proto tests/bigecho
 
 .PHONY: all check install clean

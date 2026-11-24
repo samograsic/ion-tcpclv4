@@ -178,6 +178,46 @@ static void	test_endian(void)
 	CHECK(tcp4cl_get_u32(b) == 0xDEADBEEF);
 }
 
+static void	test_node_ids(void)
+{
+	CHECK(tcp4cl_is_node_id("ipn:2.0"));
+	CHECK(tcp4cl_is_node_id("ipn:977.2.0"));
+	CHECK(tcp4cl_is_node_id("dtn://node-a/"));
+	CHECK(!tcp4cl_is_node_id("ipn:2.7"));		/*	Not service 0.	*/
+	CHECK(!tcp4cl_is_node_id("ipn:02.0"));		/*	Leading zero.	*/
+	CHECK(!tcp4cl_is_node_id("ipn:2"));
+	CHECK(!tcp4cl_is_node_id("ipn:1.2.3.0"));
+	CHECK(!tcp4cl_is_node_id("ipn:18446744073709551616.0"));
+	CHECK(!tcp4cl_is_node_id("dtn://node-a/svc"));
+	CHECK(!tcp4cl_is_node_id("dtn://node-a"));
+	CHECK(!tcp4cl_is_node_id("dtn:none"));
+	CHECK(!tcp4cl_is_node_id("http://x/"));
+	CHECK(tcp4cl_node_id_equal("ipn:2.0", "ipn:2.0"));
+	CHECK(tcp4cl_node_id_equal("ipn:2.0", "ipn:0.2.0"));
+	CHECK(tcp4cl_node_id_equal("IPN:2.0", "ipn:2.0"));
+	CHECK(!tcp4cl_node_id_equal("ipn:2.0", "ipn:3.0"));
+	CHECK(!tcp4cl_node_id_equal("ipn:2.0", "ipn:1.2.0"));
+	CHECK(tcp4cl_node_id_equal("dtn://a/", "DTN://a/"));
+	CHECK(!tcp4cl_node_id_equal("dtn://a/", "dtn://A/"));
+	CHECK(!tcp4cl_node_id_equal("ipn:2.7", "ipn:2.7"));
+	CHECK(!tcp4cl_node_id_equal("", ""));
+	CHECK(!tcp4cl_is_node_id("ipn:0.0"));		/*	Null EID.	*/
+	CHECK(!tcp4cl_is_node_id("ipn:0.0.0"));
+	{
+		char	buf[64];
+
+		CHECK(tcp4cl_node_id_canonical("IPN:0.5.0", buf, sizeof buf)
+				== 0 && strcmp(buf, "ipn:5.0") == 0);
+		CHECK(tcp4cl_node_id_canonical("ipn:977.5.0", buf, sizeof buf)
+				== 0 && strcmp(buf, "ipn:977.5.0") == 0);
+		CHECK(tcp4cl_node_id_canonical("DTN://a/", buf, sizeof buf)
+				== 0 && strcmp(buf, "dtn://a/") == 0);
+		CHECK(tcp4cl_node_id_canonical("ipn:5.1", buf, sizeof buf)
+				== -1);
+		CHECK(tcp4cl_node_id_canonical("ipn:5.0", buf, 4) == -1);
+	}
+}
+
 int	main(void)
 {
 	test_contact();
@@ -186,6 +226,7 @@ int	main(void)
 	test_small_messages();
 	test_ext_parsing();
 	test_endian();
+	test_node_ids();
 	printf("%d checks, %d failures\n", checks, failures);
 	return failures ? 1 : 0;
 }

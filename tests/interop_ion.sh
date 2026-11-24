@@ -20,6 +20,10 @@
 #   I6  100 MB in each direction simultaneously over one session (the
 #       receivers must never block on the socket while senders write)
 #
+# TLS=1 runs everything over TLS (each node has its own certificate from
+# tests/make_certs.sh and requires TLS with NODE-ID authentication), and adds
+#   I7  every session was TLS 1.3, none plaintext
+#
 # Environment: ION_PREFIX (default ~/ion), ION_SRC (default ~/work/ION-DTN).
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -39,6 +43,14 @@ on() {		# on <node> <command...>  -- run in that node's ION instance
     (cd "$WORK/n$n" && ION_NODE_LIST_DIR="$WORK/n$n" "$@")
 }
 
+# tlsenv <node>: environment for that node's tcp4cli (empty without TLS).
+tlsenv() {
+    [ "${TLS:-0}" = 1 ] || return 0
+    echo "TCP4CL_TLS_CERT=$WORK/certs/node$1.pem" \
+         "TCP4CL_TLS_KEY=$WORK/certs/node$1.key" \
+         "TCP4CL_TLS_CA=$WORK/certs/ca.pem"
+}
+
 RELAY_PID=""
 start_relay() {
     python3 "$REPO/tests/tcprelay.py" 4560 127.0.0.1 4558 &
@@ -56,14 +68,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
-make -s -C "$REPO" ION_SRC="$ION_SRC" ION_LIB="$ION_PREFIX/lib" \
+env -u TLS make -s -C "$REPO" ION_SRC="$ION_SRC" ION_LIB="$ION_PREFIX/lib" \
     PREFIX="$ION_PREFIX" install || exit 1
 rm -rf "$WORK"; mkdir -p "$WORK"
 bash "$REPO/tests/ion_node.sh" purge
 export TCP4CL_DEBUG=1
+[ "${TLS:-0}" = 1 ] && { bash "$REPO/tests/make_certs.sh" "$WORK/certs" >/dev/null || exit 1; }
 start_relay
-bash "$REPO/tests/ion_node.sh" start 2 "$WORK/n2" 4556 4=127.0.0.1:4560 || exit 1
-bash "$REPO/tests/ion_node.sh" start 4 "$WORK/n4" 4558 || exit 1
+env $(tlsenv 2) bash "$REPO/tests/ion_node.sh" start 2 "$WORK/n2" 4556 4=127.0.0.1:4560 || exit 1
+env $(tlsenv 4) bash "$REPO/tests/ion_node.sh" start 4 "$WORK/n4" 4558 || exit 1
 on 2 bpecho ipn:2.7 > /dev/null 2>&1 &
 on 4 bpecho ipn:4.7 > /dev/null 2>&1 &
 sleep 7		# let node 2's planned session come up
@@ -137,7 +150,7 @@ link_loss() {	# relay is throttled, so the transfer is mid-flight
 cla_restart() {
     on 4 bpadmin <<< "x induct tcp4 0.0.0.0:4558" > /dev/null 2>&1
     sleep 3
-    on 4 bpadmin <<< "s induct tcp4 0.0.0.0:4558" > /dev/null 2>&1
+    on 4 env $(tlsenv 4) bpadmin <<< "s induct tcp4 0.0.0.0:4558" > /dev/null 2>&1
 }
 
 echo "== I4: 100 MB bundle, TCP connection reset mid-transfer"
@@ -169,6 +182,17 @@ c=$(md5sum < "$WORK/big2.bin" | cut -d' ' -f1)
 echo "2->4 ${a:-<none>}  4->2 ${b:-<none>}"
 [ "$a" = "$sent" ] && [ "$b" = "$c" ]
 result "I6 simultaneous bulk transfer both ways, both intact" $?
+
+if [ "${TLS:-0}" = 1 ]; then
+    echo "== I7: every session used TLS"
+    logs="$WORK/n2/ion.log $WORK/n4/ion.log"
+    tls=$(cat $logs | grep -c "tcp4cli session .*, TLS)")
+    plain=$(cat $logs | grep "tcp4cli session " | grep -c "(node [^,)]*):")
+    v13=$(cat $logs | grep "tcp4cli TLS with" | grep -vc "TLSv1.3")
+    echo "TLS sessions $tls, plaintext sessions $plain, not TLS 1.3: $v13"
+    [ "$tls" -ge 2 ] && [ "$plain" -eq 0 ] && [ "$v13" -eq 0 ]
+    result "I7 all sessions TLS 1.3, none plaintext" $?
+fi
 
 echo
 grep -h "tcp4cli" "$WORK/n2/ion.log" | grep -E "session|re-forward|refus" | tail -12

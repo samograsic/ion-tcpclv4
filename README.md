@@ -14,10 +14,13 @@ session carries bundles in **both directions**.
 
 | Suite | Result |
 |---|---|
-| Wire-format unit tests (`make check`) | 44/44 (x86-64 and Raspberry Pi aarch64) |
+| Wire-format unit tests (`make check`) | 72/72 (x86-64 and Raspberry Pi aarch64) |
 | RFC 9174 conformance (raw-socket peer, `tests/conformance.py`) | 14/14 |
+| … over TLS (`TLS=1`) / with opportunistic TLS (`TLS=opportunistic`) | 26/26 / 26/26 |
 | ION ↔ ION (`tests/interop_ion.sh`) | 6/6, ~530 Mbit/s with 64 kB bundles on loopback |
+| … over TLS (`TLS=1`) | 7/7 |
 | ION ↔ Hardy (`tests/interop_hardy.sh`) | 5/5 |
+| … over TLS, mutual TLS with Hardy's rustls (`TLS=1`) | 7/7 |
 
 The same results were obtained against each ION version:
 
@@ -55,7 +58,13 @@ history). See [Testing](#testing) for what each one covers.
 | Reconnect with exponential backoff, capped at 60 s (4.1) | Yes |
 | Transfer ID exhaustion → Resource Exhaustion | Yes |
 | IPv4 and IPv6 (`[addr]:port`) | Yes |
-| **TLS (4.4)** | **No.** CAN_TLS is always 0, so it only talks to peers that don't require TLS. |
+| TLS negotiation via CAN_TLS; policy can require TLS (→ Contact Failure) (4.3) | Yes |
+| TLS 1.2+ handshake after the contact header, active entity as client, SNI for DNS names, client certificate requested (4.4.3) | Yes (TLS 1.3 in practice) |
+| Certificate path validation, X.509 v3, key usage and EKU (incl. id-kp-bundleSecurity) checks → bad_certificate (4.4.2, 4.4.4.1) | Yes |
+| Network-level authentication, DNS-ID / IPADDR-ID (4.4.4.2) | Yes, off by default as §4.4.5 recommends |
+| NODE-ID authentication (otherName id-on-bundleEID) against SESS_INIT (4.4.4.3) | Yes, required by default |
+| TLS closure alert after SESS_TERM (4.4) | Yes |
+| OCSP checking, TLS session resumption | No (both optional) |
 
 ## How it works
 
@@ -105,6 +114,10 @@ sudo make install PREFIX=/usr/local         # tcp4cli, tcp4clo, bigecho
 On the Raspberry Pi this was verified with
 `make ION_SRC=/home/pi/dtn/ione-code ION_LIB=/usr/local/lib`.
 
+TLS support is built in when the OpenSSL (1.1.1 or later) headers are
+found (`apt install libssl-dev`). Use `make TLS=0` to build without it,
+or `make TLS=1` to make missing OpenSSL a build error.
+
 ## Configure ION
 
 ```
@@ -140,6 +153,57 @@ Environment variables, read when `tcp4cli` starts:
 | `TCP4CL_MAX_SEGMENT` | 65536 | Largest segment we send (also limited by the peer's MRU) |
 | `TCP4CL_DEBUG` | 0 | 1 = per-transfer log lines in `ion.log` |
 
+### TLS
+
+Set `TCP4CL_TLS_CERT` to turn TLS on. The variables must be in the
+environment of the `bpadmin` (or `ionstart`) that starts the induct.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TCP4CL_TLS_CERT` | unset (no TLS) | Our certificate chain, PEM, end-entity certificate first |
+| `TCP4CL_TLS_KEY` | the cert file | Our private key, PEM |
+| `TCP4CL_TLS_CA` | system store | Trust anchors: a PEM file, or a hashed (`c_rehash`) directory |
+| `TCP4CL_TLS_REQUIRE` | 1 if a cert is set | 1: a peer that doesn't offer TLS gets SESS_TERM "Contact Failure" (RFC 9174 §4.3 recommends requiring TLS). 0: fall back to plaintext with such peers |
+| `TCP4CL_TLS_NODE_ID` | `require` | NODE-ID policy. `require`: the peer certificate must authenticate the Node ID in its SESS_INIT. `optional`: a certificate without a NODE-ID is accepted, but a mismatching one is not. `off`: not checked |
+| `TCP4CL_TLS_NET_ID` | `off` | DNS-ID/IPADDR-ID policy (`off`, `optional`, `require`), checked against the name we dialled and the peer's IP address |
+| `TCP4CL_TLS_EKU` | `compat` | `compat`: an EKU, if present, must allow id-kp-bundleSecurity, anyExtendedKeyUsage, or the TLS role's purpose (serverAuth for the passive peer, clientAuth for the active one). `strict`: it must allow id-kp-bundleSecurity |
+
+The certificate should follow RFC 9174 §4.4.2:
+
+* X.509 v3.
+* `subjectAltName` with an `otherName` of type id-on-bundleEID
+  (`1.3.6.1.5.5.7.8.11`) holding the node ID as an IA5String.
+* Key usage `digitalSignature`.
+
+With OpenSSL, an extension file line such as this does it:
+
+```
+subjectAltName=otherName:1.3.6.1.5.5.7.8.11;IA5STRING:ipn:268484800.0,DNS:node.example.org
+keyUsage=critical,digitalSignature
+extendedKeyUsage=1.3.6.1.5.5.7.3.35,serverAuth,clientAuth
+```
+
+`tests/make_certs.sh` builds a complete test PKI this way.
+
+What the policies protect:
+
+* An accepted session is bound to the egress plan of the Node ID that
+  the peer states in SESS_INIT. Without NODE-ID authentication, any host
+  that can reach the port can claim to be a neighbor and receive that
+  neighbor's bundles (RFC 9174 §7.9). With `TCP4CL_TLS_NODE_ID=require`
+  it cannot.
+* With `TCP4CL_TLS_REQUIRE=0` (opportunistic TLS), plaintext peers
+  are still accepted. Under the `require` NODE-ID policy, though, an
+  accepted session whose Node ID is unauthenticated carries inbound
+  bundles only: it is never bound to an egress plan.
+* On sessions we initiate, a peer that authenticates as a node other
+  than the one the plan is for is disconnected ("Contact Failure").
+  Without authentication, this mismatch is only logged.
+
+At start-up `ion.log` shows the active policy and warns if our own
+certificate's NODE-ID is missing or is not our node ID. Each session
+logs its TLS version, cipher and the peer's certificate identity.
+
 ## Testing
 
 All suites run on Linux with ION installed (scripts default to
@@ -169,14 +233,33 @@ ION_PREFIX=~/ion-420 ION_SRC=~/work/ion-src-420 tests/run_all.sh
   200 kB multi-segment bundles both ways, an outage with reconnect, and an
   unreachable planned peer that is served over its own session.
 
+With `TLS=1`, the conformance, ION ↔ ION and Hardy suites run again
+over TLS using a test PKI from `tests/make_certs.sh`. The conformance
+suite then adds tests for:
+
+* TLS required (Contact Failure).
+* TLS 1.3 and ION's NODE-ID.
+* NODE-ID Failure, Absent, and no client certificate.
+* An id-kp-bundleSecurity-only EKU being accepted.
+* An untrusted CA, a bad EKU and a bad key usage (bad_certificate).
+* The closure alert.
+* ION as the TLS client: dialing a validly certified but different
+  node (disconnected), and dialing the right node.
+
+`TLS=opportunistic` checks that a plaintext peer gets no bundles under
+the `require` NODE-ID policy.
+
 `tests/bigecho.c` is an echo service that returns the full payload. ION's
 `bpecho` truncates payloads to 1 KiB.
 
 ## Known limitations
 
-* **No TLS.** RFC 9174 expects TLS in deployed networks, and the peer's
-  Node ID is unauthenticated (RFC 9174 §7.9). Use it on trusted networks
-  or inside a VPN until TLS is added (OpenSSL, §4.4).
+* **Without TLS** (no `TCP4CL_TLS_CERT`), the peer's Node ID is
+  unauthenticated (RFC 9174 §7.9). Use plaintext only on trusted
+  networks or inside a VPN.
+* TLS policy is global: every peer must meet the same policy. There is
+  no per-neighbor policy, OCSP checking or certificate revocation list.
+  Restart the induct to pick up renewed certificates.
 * A segment larger than our Segment MRU is tolerated, not rejected.
 * If an operator deletes (`bpadmin d outduct`) a `tcp4` outduct while
   its session is active, ION handles the drain thread the same way it
@@ -198,6 +281,7 @@ ION_PREFIX=~/ion-420 ION_SRC=~/work/ion-src-420 tests/run_all.sh
 
 ```
 tcp4cl.h, tcp4cl_proto.c   RFC 9174 wire format (no ION dependencies)
+tcp4cl_tls.h, tcp4cl_tls.c TLS context and RFC 9174 certificate policy (OpenSSL)
 tcp4cli.c                  the daemon
 tcp4clo.c                  outduct stub
 tests/                     unit, conformance and interop suites

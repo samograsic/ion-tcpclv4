@@ -11,6 +11,12 @@ Usage: conformance.py <ion-host> <ion-port> <ion-node-number>
 
 The ION node must run `bigecho ipn:<node>.3` (full-payload echo) and its
 tcp4cli must have TCP4CL_TRANSFER_MRU=100000.  Standard library only.
+
+TLS mode: with TCP4CL_TEST_TLS_DIR set to a directory made by
+tests/make_certs.sh, ION must require TLS with that CA and the node's
+certificate; every test then runs over TLS, and the TLS tests (contact
+negotiation, certificate profile, NODE-ID authentication, closure alert)
+are added.
 """
 import os
 import socket
@@ -25,6 +31,25 @@ ECHO_SVC = 3
 XFER_SEGMENT, XFER_ACK, XFER_REFUSE, KEEPALIVE = 1, 2, 3, 4
 SESS_TERM, MSG_REJECT, SESS_INIT = 5, 6, 7
 END, START = 0x01, 0x02
+
+# TLS mode: directory of certificates from tests/make_certs.sh.  ION then
+# requires TLS, and every test runs over it.
+TLS_DIR = os.environ.get("TCP4CL_TEST_TLS_DIR") or None
+CAN_TLS = b"\x01" if TLS_DIR else b"\x00"
+# Opportunistic mode (ION has TCP4CL_TLS_REQUIRE=0): plaintext peers are
+# accepted, but their unauthenticated Node IDs must not be bound to plans.
+TLS_REQUIRED = os.environ.get("TCP4CL_TEST_TLS_REQUIRE", "1") == "1"
+
+
+def client_ctx(cert):
+    import ssl
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False          # NODE-ID is checked, not names
+    ctx.load_verify_locations(os.path.join(TLS_DIR, "ca.pem"))
+    if cert:
+        ctx.load_cert_chain(os.path.join(TLS_DIR, cert + ".pem"),
+                            os.path.join(TLS_DIR, cert + ".key"))
+    return ctx
 
 results = []
 
@@ -98,14 +123,25 @@ class Peer:
             raise AssertionError("expected %s, got type %d %s" % (types, t, m))
 
     def handshake(self, keepalive=30, seg_mru=1 << 20, xfer_mru=1 << 24,
-                  node_id="ipn:9.0", sess_exts=b""):
-        self.send(b"dtn!\x04\x00")
+                  node_id="ipn:9.0", sess_exts=b"", cert="node9"):
+        """Contact header (+ TLS in TLS mode, as client with the given
+        certificate, None for none), then SESS_INIT exchange."""
+        use_tls = TLS_DIR is not None
+        self.send(b"dtn!\x04" + (b"\x01" if use_tls else b"\x00"))
         hdr = self.recv_exact(6)
         assert hdr[:4] == b"dtn!" and hdr[4] == 4, hdr
+        if use_tls:
+            assert hdr[5] & 1, "peer does not offer TLS"
+            self.start_tls(cert)
         self.send(sess_init(keepalive, seg_mru, xfer_mru, node_id, sess_exts))
         t, m = self.expect([SESS_INIT, SESS_TERM])
         self.peer_init = m if t == SESS_INIT else None
         return t, m
+
+    def start_tls(self, cert):
+        """RFC 9174 4.4.3: TLS client role, verifying ION's certificate
+        against the test CA."""
+        self.s = client_ctx(cert).wrap_socket(self.s)
 
     def close(self):
         try:
@@ -247,7 +283,7 @@ def test_version_mismatch():
     p = Peer(timeout=5)
     p.send(b"dtn!\x03\x00")
     hdr = p.recv_exact(6)
-    assert hdr == b"dtn!\x04\x00", hdr
+    assert hdr == b"dtn!\x04" + CAN_TLS, hdr
     t, m = p.expect([SESS_TERM], 5)
     assert m["reason"] == 2 and not (m["flags"] & 1), m
     p.close()
@@ -428,6 +464,220 @@ def test_ending_refuses():
     p.send(segment(START | END, 4, bundle(NODE, 1, 9, 1, b"late", 4)))
     t, m = p.expect([XFER_REFUSE], 5)
     assert m == dict(reason=6, id=4), m
+    p.close()
+
+
+# ------------------------------------------------- TLS (RFC 9174 4.3, 4.4)
+
+def tls_check(name, first=False, when=True):
+    """Registers the test only in TLS mode (first: run before all others,
+    while ION's reconnect backoff to our listener is still short)."""
+    if not TLS_DIR or not when:
+        return lambda fn: fn
+
+    def reg(fn):
+        run = check(name)(fn)
+        if first:
+            TESTS.remove(run)
+            TESTS.insert(sum(1 for t in TESTS if getattr(t, "first", 0)), run)
+            run.first = 1
+        return run
+    return reg
+
+
+# ION's active role: run_conformance.sh gives ION an egress plan for node 7
+# at this address; ION dials it as soon as it starts, so listen now.
+ACTIVE_PORT = 4599
+LISTENER = None
+if TLS_DIR:
+    LISTENER = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    LISTENER.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    LISTENER.bind(("127.0.0.1", ACTIVE_PORT))
+    LISTENER.listen(4)
+
+
+def accept_ion(cert, timeout=40.0):
+    """Accepts ION's connection and runs the passive side of contact and
+    TLS (server role, client certificate required)."""
+    import ssl
+    LISTENER.settimeout(timeout)
+    conn, _ = LISTENER.accept()
+    conn.settimeout(10)
+    p = Peer.__new__(Peer)
+    p.s, p.peer_init = conn, None
+    hdr = p.recv_exact(6)
+    assert hdr == b"dtn!\x04\x01", hdr       # active sends first, CAN_TLS
+    p.send(b"dtn!\x04\x01")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(os.path.join(TLS_DIR, cert + ".pem"),
+                        os.path.join(TLS_DIR, cert + ".key"))
+    ctx.load_verify_locations(os.path.join(TLS_DIR, "ca.pem"))
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    p.s = ctx.wrap_socket(conn, server_side=True)
+    return p
+
+
+def expect_contact_failure(p, t, m):
+    """Both entities send SESS_INIT (figure 17); ION authenticates the
+    peer's NODE-ID on receiving it, so its own SESS_INIT may come first."""
+    if t == SESS_INIT:
+        t, m = p.expect([SESS_TERM], 5)
+    assert t == SESS_TERM, (t, m)
+    assert m["reason"] == 4 and not (m["flags"] & 1), m     # Contact Failure
+
+
+def tls_rejected(cert):
+    """Runs the TLS handshake with the given client certificate and
+    returns the error that ended it.  With TLS 1.3 the server's verdict
+    on the client certificate arrives after the client's side of the
+    handshake has finished, so it is read after sending SESS_INIT."""
+    import ssl
+    p = Peer(timeout=5)
+    try:
+        p.send(b"dtn!\x04\x01")
+        assert p.recv_exact(6)[5] & 1
+        p.start_tls(cert)
+        p.send(sess_init(30, 1 << 20, 1 << 24, "ipn:9.0"))
+        data = p.s.recv(1)
+    except (ssl.SSLError, OSError) as e:
+        return "%s %s" % (type(e).__name__, e)
+    finally:
+        p.close()
+    raise AssertionError("session continued (read %r)" % data)
+
+
+@tls_check("4.4.3 ION as TLS client: a validly certified but different node "
+           "(ipn:1.0 at the address planned for ipn:7.0) is disconnected",
+           first=True)
+def test_tls_active_wrong_node():
+    p = accept_ion("node1")
+    t, m = p.expect([SESS_INIT], 10)            # active entity sends first
+    assert m["node_id"] == "ipn:%d.0" % NODE, m
+    p.send(sess_init(30, 1 << 20, 1 << 24, "ipn:1.0"))
+    expect_contact_failure(p, *p.expect([SESS_TERM], 5))
+    p.close()
+
+
+@tls_check("4.4.3 ION as TLS client: presents its certificate, opens session "
+           "with the planned node", first=True)
+def test_tls_active_session():
+    try:
+        p = accept_ion("node7")
+        der = p.s.getpeercert(binary_form=True)
+        assert ("ipn:%d.0" % NODE).encode() in der, "ION's NODE-ID missing"
+        assert p.s.version() == "TLSv1.3", p.s.version()
+        t, m = p.expect([SESS_INIT], 10)
+        p.send(sess_init(30, 1 << 20, 1 << 24, "ipn:7.0"))
+        p.send(struct.pack(">BBB", SESS_TERM, 0, 0))   # opened; now end it
+        t, m = p.expect([SESS_TERM], 5)
+        assert m["flags"] & 1, m
+        p.close()
+    finally:
+        LISTENER.close()
+
+
+@tls_check("4.3 TLS required: no CAN_TLS -> SESS_TERM(Contact Failure)",
+           when=TLS_REQUIRED)
+def test_tls_required():
+    p = Peer(timeout=5)
+    p.send(b"dtn!\x04\x00")
+    hdr = p.recv_exact(6)
+    assert hdr == b"dtn!\x04\x01", hdr
+    expect_contact_failure(p, *p.expect([SESS_TERM], 5))   # in plaintext
+    p.close()
+
+
+@tls_check("opportunistic TLS: plaintext peer is accepted, but its "
+           "unauthenticated Node ID gets no bundles", when=not TLS_REQUIRED)
+def test_tls_plaintext_unbound():
+    p = Peer(timeout=5)
+    p.send(b"dtn!\x04\x00")
+    assert p.recv_exact(6)[5] & 1
+    p.send(sess_init(30, 1 << 20, 1 << 24, "ipn:6.0"))
+    t, m = p.expect([SESS_INIT], 5)
+    # Inbound works; bigecho's reply to ipn:6.1 must not come back here.
+    p.send(segment(START | END, 1, bundle(NODE, ECHO_SVC, 6, 1, b"hi", 1)))
+    t, m = p.expect([XFER_ACK], 5)
+    try:
+        t, m = p.expect([XFER_SEGMENT], 4)
+    except (TimeoutError, socket.timeout):
+        p.close()
+        return
+    raise AssertionError("bundle for ipn:6.0 sent to an unauthenticated "
+                         "plaintext session")
+
+
+@tls_check("4.4.3 TLS 1.3 session, ION certificate valid with its NODE-ID")
+def test_tls_session():
+    p = Peer()
+    t, m = p.handshake()
+    assert t == SESS_INIT, m
+    assert p.s.version() == "TLSv1.3", p.s.version()
+    der = p.s.getpeercert(binary_form=True)
+    assert ("ipn:%d.0" % NODE).encode() in der, "no NODE-ID in certificate"
+    p.send(segment(START | END, 1, bundle(NODE, 1, 9, 1, b"tls", 1)))
+    t, m = p.expect([XFER_ACK], 5)
+    assert m["id"] == 1, m
+    p.close()
+
+
+@tls_check("4.4.4.3 NODE-ID Failure (cert ipn:9.0, says ipn:8.0) -> Contact Failure")
+def test_tls_nodeid_mismatch():
+    p = Peer()
+    expect_contact_failure(p, *p.handshake(node_id="ipn:8.0"))
+    p.close()
+
+
+@tls_check("4.4.4.3 NODE-ID Absent (no NODE-ID in cert) -> Contact Failure")
+def test_tls_nodeid_absent():
+    p = Peer()
+    expect_contact_failure(p, *p.handshake(cert="nonodeid"))
+    p.close()
+
+
+@tls_check("4.4.3 no client certificate -> NODE-ID Absent -> Contact Failure")
+def test_tls_no_client_cert():
+    p = Peer()
+    expect_contact_failure(p, *p.handshake(cert=None))
+    p.close()
+
+
+@tls_check("4.4.2 EKU with only id-kp-bundleSecurity is accepted")
+def test_tls_bundle_security_eku():
+    p = Peer()
+    t, m = p.handshake(cert="bsonly")
+    assert t == SESS_INIT, m
+    p.close()
+
+
+@tls_check("4.4.4.1 certificate from untrusted CA -> bad_certificate alert")
+def test_tls_untrusted():
+    err = tls_rejected("rogue")
+    assert "BAD_CERTIFICATE" in err.upper(), err
+
+
+@tls_check("4.4.4.1 EKU without bundleSecurity/clientAuth -> bad_certificate")
+def test_tls_bad_eku():
+    err = tls_rejected("badeku")
+    assert "BAD_CERTIFICATE" in err.upper(), err
+
+
+@tls_check("4.4.4.1 key usage without digitalSignature -> bad_certificate")
+def test_tls_bad_ku():
+    err = tls_rejected("badku")
+    assert "BAD_CERTIFICATE" in err.upper(), err
+
+
+@tls_check("4.4 SESS_TERM exchange is followed by a TLS closure alert")
+def test_tls_close_notify():
+    p = Peer()
+    p.handshake()
+    p.send(struct.pack(">BBB", SESS_TERM, 0, 0))
+    t, m = p.expect([SESS_TERM], 5)
+    assert m["flags"] & 1, m
+    p.s.settimeout(5)
+    data = p.s.recv(1)          # close_notify: b""; bare TCP FIN: SSLEOFError
+    assert data == b"", data
     p.close()
 
 

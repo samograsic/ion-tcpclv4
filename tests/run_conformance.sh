@@ -13,7 +13,7 @@ export PATH=$ION_PREFIX/bin:$PATH
 export LD_LIBRARY_PATH=$ION_PREFIX/lib
 export ION_NODE_LIST_DIR=$WORK/ion
 
-make -s -C "$REPO" ION_SRC="$ION_SRC" ION_LIB="$ION_PREFIX/lib" \
+env -u TLS make -s -C "$REPO" ION_SRC="$ION_SRC" ION_LIB="$ION_PREFIX/lib" \
     PREFIX="$ION_PREFIX" install || exit 1
 
 cleanup() {
@@ -26,7 +26,28 @@ trap cleanup EXIT
 rm -rf "$WORK"; mkdir -p "$WORK"
 bash "$REPO/tests/ion_node.sh" purge
 export TCP4CL_TRANSFER_MRU=100000 TCP4CL_DEBUG=1
-bash "$REPO/tests/ion_node.sh" start $NODE "$WORK/ion" $PORT || exit 1
+
+# TLS=1: ION requires TLS (node certificate, test CA, default NODE-ID
+# policy) and the whole suite runs over TLS, plus the TLS tests.
+# TLS=opportunistic: the same, but ION accepts plaintext peers
+# (TCP4CL_TLS_REQUIRE=0), which must then get no bundles.
+if [ "${TLS:-0}" = opportunistic ]; then
+    export TCP4CL_TLS_REQUIRE=0 TCP4CL_TEST_TLS_REQUIRE=0
+    TLS=1
+fi
+if [ "${TLS:-0}" = 1 ]; then
+    bash "$REPO/tests/make_certs.sh" "$WORK/certs" >/dev/null || exit 1
+    export TCP4CL_TLS_CERT=$WORK/certs/node$NODE.pem
+    export TCP4CL_TLS_KEY=$WORK/certs/node$NODE.key
+    export TCP4CL_TLS_CA=$WORK/certs/ca.pem
+    export TCP4CL_TEST_TLS_DIR=$WORK/certs
+fi
+# In TLS mode ION also has a plan for node 7 at a listener run by
+# conformance.py, so ION's active (TLS client) role is tested too.
+PEERS=()
+[ "${TLS:-0}" = 1 ] && PEERS=("7=127.0.0.1:4599")
+bash "$REPO/tests/ion_node.sh" start $NODE "$WORK/ion" $PORT "${PEERS[@]}" \
+    || exit 1
 (cd "$WORK/ion" && exec bigecho ipn:$NODE.3 > bigecho.log 2>&1) &
 sleep 2
 
