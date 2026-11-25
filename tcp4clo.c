@@ -25,6 +25,8 @@ int	tcp4clo(saddr a1, saddr a2, saddr a3, saddr a4, saddr a5,
 #else
 int	main(int argc, char *argv[])
 {
+	(void) argc;
+	(void) argv;
 #endif
 	if (bp_attach() < 0)
 	{

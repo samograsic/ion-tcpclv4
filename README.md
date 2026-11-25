@@ -30,6 +30,15 @@ The same results were obtained against each ION version:
 | `ion-open-source-4.2.0` (latest release) | pass |
 | `integration` at `62d0df41e` (23 Nov 2026) | pass |
 
+Built into ION with the patch in `ion-patch/`, the CLA also compiles
+without warnings under ION's own `-Werror` flags:
+
+| ION built with the CLA | Tests with the ION-built `tcp4cli` |
+|---|---|
+| 4.2.0, `ion-4.2.0-tcpcl4.patch` on a clean tree | all suites pass |
+| 4.1.2, `integrate.sh` | conformance over TLS 26/26, ION ↔ ION 6/6 |
+| `integration` at `b7e2c84a9` (24 Nov 2026), `integrate.sh` | conformance over TLS 26/26, ION ↔ ION 6/6 |
+
 The build detects the ION API automatically. ION 4.2 replaced
 `getOwnNodeNbr()` with `getOwnFqnn()` (RFC 9758 `ipn` node numbers) and
 dropped the `Object` type alias; the code uses `SdrObject` and picks the
@@ -102,8 +111,28 @@ induct/outduct model.
 
 ## Build
 
-`bpP.h` is private, so the build needs the ION **source tree** plus the
-installed libraries:
+There are two ways to install the CLA.
+
+**Built into ION (recommended for new installs).** A patch adds the CLA
+to ION's source tree, and ION's own `./configure && make install` then
+builds and installs `tcp4cli` and `tcp4clo`:
+
+```sh
+cd ion-4.2.0                              # ION 4.2.0 source tree
+patch -p1 < /path/to/ion-tcpclav4/ion-patch/ion-4.2.0-tcpcl4.patch
+autoreconf -fi
+./configure                               # reports "TCPCLv4 CLA (tcp4cli): yes; TLS: yes"
+make && sudo make install && sudo ldconfig
+```
+
+[ion-patch/README.md](ion-patch/README.md) has the full instructions,
+including other ION versions (`ion-patch/integrate.sh`), ION's
+`integration` branch (which has a separate TCPCLv4 implementation using
+the same program names), upgrading a running node and removal.
+
+**Built separately**, against an ION that is already installed. `bpP.h` is
+private, so this build needs the ION **source tree** plus the installed
+libraries:
 
 ```sh
 make ION_SRC=/path/to/ION-DTN ION_LIB=/usr/local/lib
@@ -219,6 +248,10 @@ tests/run_all.sh        # everything below
 ION_PREFIX=~/ion-420 ION_SRC=~/work/ion-src-420 tests/run_all.sh
 ```
 
+To test the `tcp4cli` of an ION that was built with the patch in
+`ion-patch/`, rather than the separately built one, add
+`TCP4CL_INSTALL_TARGET=install-tools`.
+
 * **`tests/test_proto.c`** checks the encoders and parsers against byte
   vectors written by hand from the RFC's message figures.
 * **`tests/conformance.py`** is a raw TCPCLv4 peer in Python (stdlib
@@ -291,6 +324,7 @@ tcp4clo.c                  outduct stub
 tests/                     unit, conformance and interop suites
 docs/BIDIRECTIONAL.md      bidirectionality analysis
 docs/TLS.md                TLS setup guide
+ion-patch/                 patch and script that build the CLA into ION's source tree
 archive/                   the previous implementation and notes (superseded)
 ```
 

@@ -89,10 +89,14 @@ check: tests/test_proto
 tests/bigecho: tests/bigecho.c $(ION_STAMP)
 	$(CC) $(CFLAGS) $(ION_INC) $(LDFLAGS) -o $@ $< $(LIBS)
 
-install: $(PROGRAMS) tests/bigecho
-	install -m 755 $(PROGRAMS) tests/bigecho $(PREFIX)/bin/
+install: $(PROGRAMS) install-tools
+	install -m 755 $(PROGRAMS) $(PREFIX)/bin/
+
+# Only the test tool, for testing a tcp4cli built inside ION (ion-patch/).
+install-tools: tests/bigecho
+	install -m 755 tests/bigecho $(PREFIX)/bin/
 
 clean:
 	rm -f *.o .ion-src.* .tls-* $(PROGRAMS) tests/test_proto tests/bigecho
 
-.PHONY: all check install clean
+.PHONY: all check install install-tools clean

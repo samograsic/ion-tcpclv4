@@ -71,7 +71,7 @@ cleanup() {
 trap cleanup EXIT
 
 env -u TLS make -s -C "$REPO" ION_SRC="$ION_SRC" ION_LIB="$ION_PREFIX/lib" \
-    PREFIX="$ION_PREFIX" install || exit 1
+    PREFIX="$ION_PREFIX" "${TCP4CL_INSTALL_TARGET:-install}" || exit 1
 rm -rf "$WORK"; mkdir -p "$WORK"
 bash "$REPO/tests/ion_node.sh" purge
 export TCP4CL_DEBUG=1

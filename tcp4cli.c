@@ -326,6 +326,7 @@ static const char	*sessTag(Session *s)
 
 static void	handleStop(int signum)
 {
+	(void) signum;
 	gRunning = 0;
 	isignal(SIGTERM, handleStop);
 }
@@ -527,7 +528,7 @@ static int	tlsSendAll(Session *s, const uint8_t *p, size_t len)
 
 	while (len > 0)
 	{
-		n = tlsCall(s, 1, (void *) p, len, &err);
+		n = tlsCall(s, 1, (void *) (uintptr_t) p, len, &err);
 		if (n > 0)
 		{
 			p += n;
@@ -1842,7 +1843,7 @@ static int	planEidFor(const char *nodeId, char *buf, size_t len)
 	if (n == 0 || n + 3 > len) return -1;
 	if (strncmp(nodeId, "ipn:", 4) == 0)
 	{
-		istrcpy(buf, (char *) nodeId, len);
+		snprintf(buf, len, "%s", nodeId);
 		return 0;
 	}
 
@@ -1851,7 +1852,7 @@ static int	planEidFor(const char *nodeId, char *buf, size_t len)
 		/*	dtn-scheme plans need a terminating wild-card
 		 *	demux to match any destination at that node.	*/
 
-		istrcpy(buf, (char *) nodeId, len);
+		snprintf(buf, len, "%s", nodeId);
 		if (nodeId[n - 1] == '*') return 0;
 		istrcat(buf, nodeId[n - 1] == '/' ? "*" : "/*", len);
 		return 0;
@@ -1904,7 +1905,7 @@ static Link	*createAutoLink(const char *planEid)
 	char		eid[MAX_EID_LEN];
 	int		r;
 
-	istrcpy(eid, (char *) planEid, sizeof eid);
+	snprintf(eid, sizeof eid, "%s", planEid);
 	findPlan(eid, &vplan, &vplanElt);
 	if (vplanElt == 0)
 	{
@@ -2619,6 +2620,7 @@ static void	*listenerMain(void *parm)
 	Session			*s;
 	char			desc[INET6_ADDRSTRLEN + 8];
 
+	(void) parm;
 	while (gRunning)
 	{
 		peerLen = sizeof peer;
@@ -3334,7 +3336,8 @@ int	main(int argc, char *argv[])
 	pthread_t	listener;
 	time_t		lastRescan = 0;
 	time_t		now;
-	const char	*candidates[] = { "tcp4", "tcp" };
+	char		proto4[] = "tcp4", proto3[] = "tcp";
+	char		*candidates[] = { proto4, proto3 };
 	int		i;
 
 	if (ductName == NULL)
@@ -3355,9 +3358,9 @@ int	main(int argc, char *argv[])
 	vduct = NULL;
 	for (i = 0; i < 2 && vduct == NULL; i++)
 	{
-		findInduct((char *) candidates[i], ductName, &vduct, &vductElt);
+		findInduct(candidates[i], ductName, &vduct, &vductElt);
 		if (vductElt == 0) vduct = NULL;
-		else istrcpy(gProto, (char *) candidates[i], sizeof gProto);
+		else istrcpy(gProto, candidates[i], sizeof gProto);
 	}
 
 	if (vduct == NULL)

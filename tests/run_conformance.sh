@@ -16,7 +16,7 @@ export LD_LIBRARY_PATH=$ION_PREFIX/lib
 export ION_NODE_LIST_DIR=$WORK/ion
 
 env -u TLS make -s -C "$REPO" ION_SRC="$ION_SRC" ION_LIB="$ION_PREFIX/lib" \
-    PREFIX="$ION_PREFIX" install || exit 1
+    PREFIX="$ION_PREFIX" "${TCP4CL_INSTALL_TARGET:-install}" || exit 1
 
 cleanup() {
     pkill -f "bigecho ipn:$NODE.3" 2>/dev/null
