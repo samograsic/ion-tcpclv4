@@ -16,6 +16,8 @@
 # <dir>/wrongip.pem/.key ipn:9.0, DNS-ID elsewhere.example, IPADDR-ID 192.0.2.1
 #
 # Test material only: unencrypted keys, 30-day validity.
+#
+# Author: Samo Grasic, LateLab AB, Sweden
 set -e
 dir=$1
 [ -n "$dir" ] || { echo "usage: $0 <dir>" >&2; exit 2; }

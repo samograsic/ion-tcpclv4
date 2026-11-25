@@ -1,6 +1,8 @@
 #!/bin/bash
 # Runs tests/conformance.py against a fresh ION node using tcp4cli.
 # Environment: ION_PREFIX (default ~/ion), ION_SRC (default ~/work/ION-DTN).
+#
+# Author: Samo Grasic, LateLab AB, Sweden
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 ION_PREFIX=${ION_PREFIX:-$HOME/ion}

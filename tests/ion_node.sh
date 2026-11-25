@@ -13,6 +13,8 @@
 # System V IPC owned by the current user.  The test suites call it at start
 # and at exit.  Run them only on a dedicated test machine -- never on a
 # host running a live ION node (such as the Raspberry Pi).
+#
+# Author: Samo Grasic, LateLab AB, Sweden
 
 set -e
 cmd=$1; shift

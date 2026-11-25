@@ -26,6 +26,8 @@
 # Environment: HARDY_DIR (default ~/work/hardy), ION_PREFIX (default ~/ion),
 # ION_SRC (default ~/work/ION-DTN).  Requires ION and Hardy (bp,
 # hardy-bpa-server) to be built.
+#
+# Author: Samo Grasic, LateLab AB, Sweden
 
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)

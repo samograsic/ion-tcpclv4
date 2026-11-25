@@ -1,6 +1,8 @@
 /*
 	tcp4cl_proto.c:	RFC 9174 (TCPCLv4) message encoders and
 			parsers.  No ION dependencies; see tcp4cl.h.
+
+	Author: Samo Grasic, LateLab AB, Sweden
 									*/
 #include "tcp4cl.h"
 #include <string.h>

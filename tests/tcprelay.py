@@ -6,6 +6,8 @@
 SIGUSR1 toggles a 20 MB/s rate limit (so a large transfer is reliably in
 flight when the link is cut).  SIGTERM resets every relayed connection
 (SO_LINGER 0), which looks to both endpoints like an abrupt link failure.
+
+Author: Samo Grasic, LateLab AB, Sweden
 """
 import signal
 import socket

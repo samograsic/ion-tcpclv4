@@ -6,6 +6,8 @@
 			transfers.
 
 	Usage:	bigecho <own endpoint ID>
+
+	Author: Samo Grasic, LateLab AB, Sweden
 									*/
 #include "bp.h"
 

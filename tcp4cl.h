@@ -9,6 +9,8 @@
 	All multi-octet fields are big-endian (network byte order),
 	fixed width, exactly as specified in RFC 9174 sections 4-6.
 	TCPCLv4 does NOT use CBOR or SDNVs anywhere on the wire.
+
+	Author: Samo Grasic, LateLab AB, Sweden
 									*/
 #ifndef _TCP4CL_H_
 #define _TCP4CL_H_

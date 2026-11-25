@@ -13,6 +13,8 @@
 		a protocol tcp4
 		a induct tcp4 0.0.0.0:4556 tcp4cli
 		a outduct tcp4 peer.example.org:4556 tcp4clo
+
+	Author: Samo Grasic, LateLab AB, Sweden
 									*/
 #include "bpP.h"
 

@@ -92,6 +92,8 @@
 
 	Copyright (c) 2026.  Based on the structure of ION's tcpcli.c
 	(TCPCLv3) by Scott Burleigh, Jet Propulsion Laboratory.
+
+	Author: Samo Grasic, LateLab AB, Sweden
 									*/
 #include "bpP.h"
 #include "tcp4cl.h"

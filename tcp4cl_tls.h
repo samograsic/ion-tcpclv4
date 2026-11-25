@@ -22,6 +22,8 @@
 	*  Identity checks (section 4.4.4) are exposed separately so
 	   that the adapter can apply its policy after the handshake
 	   (network-level identifiers) and after SESS_INIT (NODE-ID).
+
+	Author: Samo Grasic, LateLab AB, Sweden
 									*/
 #ifndef _TCP4CL_TLS_H_
 #define _TCP4CL_TLS_H_

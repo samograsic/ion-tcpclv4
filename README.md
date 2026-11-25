@@ -155,6 +155,10 @@ Environment variables, read when `tcp4cli` starts:
 
 ### TLS
 
+**[docs/TLS.md](docs/TLS.md) is a step-by-step setup guide**: creating a
+CA, issuing node certificates, configuring each node, checking that it
+works, troubleshooting, and renewal. This section is the reference.
+
 Set `TCP4CL_TLS_CERT` to turn TLS on. The variables must be in the
 environment of the `bpadmin` (or `ionstart`) that starts the induct.
 
@@ -286,5 +290,10 @@ tcp4cli.c                  the daemon
 tcp4clo.c                  outduct stub
 tests/                     unit, conformance and interop suites
 docs/BIDIRECTIONAL.md      bidirectionality analysis
+docs/TLS.md                TLS setup guide
 archive/                   the previous implementation and notes (superseded)
 ```
+
+## Author
+
+Samo Grasic, LateLab AB, Sweden

@@ -3,6 +3,8 @@
 			parsers in tcp4cl_proto.c.  Expected octets are
 			written out by hand from the message layouts in
 			RFC 9174 sections 4.2, 4.6, 5.1, 5.2 and 6.1.
+
+	Author: Samo Grasic, LateLab AB, Sweden
 									*/
 #include "tcp4cl.h"
 #include <stdio.h>

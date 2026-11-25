@@ -17,6 +17,8 @@ tests/make_certs.sh, ION must require TLS with that CA and the node's
 certificate; every test then runs over TLS, and the TLS tests (contact
 negotiation, certificate profile, NODE-ID authentication, closure alert)
 are added.
+
+Author: Samo Grasic, LateLab AB, Sweden
 """
 import os
 import socket

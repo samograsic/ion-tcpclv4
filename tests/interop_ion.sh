@@ -25,6 +25,8 @@
 #   I7  every session was TLS 1.3, none plaintext
 #
 # Environment: ION_PREFIX (default ~/ion), ION_SRC (default ~/work/ION-DTN).
+#
+# Author: Samo Grasic, LateLab AB, Sweden
 set -u
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 ION_PREFIX=${ION_PREFIX:-$HOME/ion}

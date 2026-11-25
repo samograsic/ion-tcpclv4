@@ -2,6 +2,8 @@
 	tcp4cl_tls.c:	TLS context and certificate policy for the ION
 			TCPCLv4 convergence-layer adapter (RFC 9174
 			section 4.4).  See tcp4cl_tls.h.
+
+	Author: Samo Grasic, LateLab AB, Sweden
 									*/
 #include "tcp4cl_tls.h"
 #include "tcp4cl.h"

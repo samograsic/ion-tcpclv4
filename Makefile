@@ -8,6 +8,7 @@
 #   make ION_SRC=$HOME/work/ION-DTN ION_LIB=$HOME/ion/lib
 #   make ION_SRC=/home/pi/dtn/ione-code ION_LIB=/usr/local/lib
 #
+# Author: Samo Grasic, LateLab AB, Sweden
 
 ION_SRC ?= ./ione-code
 ION_LIB ?= /usr/local/lib

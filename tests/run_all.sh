@@ -3,6 +3,8 @@
 # ION <-> ION and ION <-> Hardy, then the conformance and interop suites
 # again over TLS.
 # Environment: ION_PREFIX, ION_SRC, HARDY_DIR (see individual scripts).
+#
+# Author: Samo Grasic, LateLab AB, Sweden
 set -u
 DIR=$(cd "$(dirname "$0")" && pwd)
 ION_PREFIX=${ION_PREFIX:-$HOME/ion}
