@@ -143,6 +143,13 @@ sudo make install PREFIX=/usr/local         # tcp4cli, tcp4clo, bigecho
 On the Raspberry Pi this was verified with
 `make ION_SRC=/home/pi/dtn/ione-code ION_LIB=/usr/local/lib`.
 
+The CLA must be compiled with the same `SPACE_ORDER` as ION itself (ION's
+configure uses 3 on x86_64 and aarch64, and 2 on 32-bit hosts). The
+Makefile takes the value from `ION_SRC` when that is a configured tree,
+and otherwise from the compiler's pointer size; `make SPACE_ORDER=2`
+overrides it. With the wrong value `tcp4cli` logs its own node ID as
+`ipn:u.0` and refuses every TLS peer.
+
 TLS support is built in when the OpenSSL (1.1.1 or later) headers are
 found (`apt install libssl-dev`). Use `make TLS=0` to build without it,
 or `make TLS=1` to make missing OpenSSL a build error.

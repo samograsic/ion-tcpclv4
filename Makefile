@@ -30,10 +30,27 @@ ifneq ($(shell grep -s getOwnFqnn $(ION_SRC)/ici/include/ion.h),)
 CFLAGS  += -DION_HAS_FQNN
 endif
 
-# Record which ION tree the objects were built against; rebuild when
-# ION_SRC changes (otherwise objects built for another ION are reused).
+# ION's configure compiles with -DSPACE_ORDER=3 on 64-bit hosts (x86_64,
+# aarch64) and leaves platform.h's default of 2 on 32-bit ones. platform.h
+# derives the uvast type and its printf format from it, so this code must
+# be compiled with the same value as the ION it links against: built with
+# 2 against a 64-bit ION, tcp4cli formats its own node ID as "ipn:u.0" and
+# NODE-ID authentication fails for every peer.
+# The value comes from a configured ION source tree when ION_SRC is one,
+# otherwise from the compiler's pointer size. Override: make SPACE_ORDER=n.
+SPACE_ORDER ?= $(or \
+    $(shell sed -n 's/.*-DSPACE_ORDER=\([0-9]\).*/\1/p' $(ION_SRC)/Makefile 2>/dev/null | head -1),\
+    $(shell echo __SIZEOF_POINTER__ | $(CC) -E -P - 2>/dev/null | sed -n 's/^8$$/3/p;s/^4$$/2/p'))
+ifeq ($(findstring -DSPACE_ORDER,$(CFLAGS)),)
+ifneq ($(strip $(SPACE_ORDER)),)
+CFLAGS  += -DSPACE_ORDER=$(strip $(SPACE_ORDER))
+endif
+endif
+
+# Record which ION tree and word size the objects were built for; rebuild
+# when either changes (otherwise objects built for another ION are reused).
 .DEFAULT_GOAL := all
-ION_STAMP := .ion-src.$(shell echo '$(abspath $(ION_SRC))' | md5sum | cut -c1-8)
+ION_STAMP := .ion-src.$(shell echo '$(abspath $(ION_SRC)) $(strip $(SPACE_ORDER))' | md5sum | cut -c1-8)
 $(ION_STAMP):
 	rm -f .ion-src.* tcp4cli.o tcp4clo.o tests/bigecho
 	touch $@
