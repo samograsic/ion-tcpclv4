@@ -8,3 +8,12 @@ tests/test_proto
 tests/bigecho
 .ion-src.*
 .tls-*
+
+# Local-only: node configuration, helper scripts and the superseded
+# implementation (not published).
+archive/
+host*.rc
+host*.rc.*
+host*.ionconfig
+kill_tcpv4.sh
+restartIon.sh

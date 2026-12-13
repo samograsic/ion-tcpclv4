@@ -332,7 +332,6 @@ tests/                     unit, conformance and interop suites
 docs/BIDIRECTIONAL.md      bidirectionality analysis
 docs/TLS.md                TLS setup guide
 ion-patch/                 patch and script that build the CLA into ION's source tree
-archive/                   the previous implementation and notes (superseded)
 ```
 
 ## Author
